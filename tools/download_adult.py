@@ -22,7 +22,7 @@ def main() -> None:
         df = df.drop(columns=["education-num"])
 
     # Save cleaned dataset
-    out_path = "C:\\Users\\USER\\Desktop\\SafeData\\data\\adult.csv"
+    out_path = os.path.join("data", "adult.csv")
     df.to_csv(out_path, index=False)
 
     print(f"✔ Saved dataset to {out_path}")
