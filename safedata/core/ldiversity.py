@@ -20,19 +20,15 @@ def enforce_l_diversity(
     if sensitive_attr not in df.columns:
         raise ValueError(f"Sensitive attribute '{sensitive_attr}' not found in dataset")
 
-    # Count distinct sensitive values per QID-group
-    diversity = (
-        df.groupby(qids, observed=False)[sensitive_attr]
-        .nunique(dropna=True)
-        .reset_index(name="distinct_sensitive_values")
-    )
+    # Count distinct sensitive values per QID-group. observed=True counts only
+    # groups that hold records, not every possible combination of age bins.
+    groups = df.groupby(qids, observed=True, dropna=False)[sensitive_attr]
+    diversity = groups.nunique(dropna=True)
 
     total_groups = len(diversity)
 
     # Identify violating groups
-    violating = diversity[diversity["distinct_sensitive_values"] < L]
-
-    violating_groups = len(violating)
+    violating_groups = int((diversity < L).sum())
 
     violation_ratio = (
         violating_groups / total_groups if total_groups > 0 else 0.0
@@ -53,13 +49,9 @@ def enforce_l_diversity(
         }
 
     # ---- Suppress violating records ----
-    merge_cols = qids
-
-    valid_groups = diversity[diversity["distinct_sensitive_values"] >= L][merge_cols]
-
     df_before = len(df)
 
-    df_after = df.merge(valid_groups, on=qids, how="inner")
+    df_after = df[groups.transform("nunique") >= L].copy()
 
     removed = df_before - len(df_after)
 

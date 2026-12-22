@@ -19,16 +19,19 @@ class RiskAssessor:
     def equivalence_class_sizes(self) -> pd.Series:
         """
         Size of each equivalence class defined by QIDs.
+
+        Missing values count as a value, so every record is in some class.
         """
-        return self.df.groupby(self.qids, observed=True).size()
+        return self.df.groupby(self.qids, observed=True, dropna=False).size()
 
     def uniqueness_ratio(self) -> float:
         """
         Fraction of records that are unique on QIDs.
         """
         sizes = self.equivalence_class_sizes()
-        unique_count = (sizes == 1).sum()
-        return unique_count / len(self.df)
+        if len(self.df) == 0:
+            return 0.0
+        return float((sizes == 1).sum() / len(self.df))
 
     def risk_report(self) -> Dict[str, Any]:
         """
@@ -42,8 +45,8 @@ class RiskAssessor:
         return {
             "records": int(len(self.df)),
             "num_equivalence_classes": int(len(sizes)),
-            "uniqueness_ratio": float((sizes == 1).sum() / len(self.df)),
-            "avg_equiv_class_size": float(sizes.mean()),
-            "min_equiv_class_size": int(sizes.min()),
-            "max_equiv_class_size": int(sizes.max()),
+            "uniqueness_ratio": self.uniqueness_ratio(),
+            "avg_equiv_class_size": float(sizes.mean()) if len(sizes) else 0.0,
+            "min_equiv_class_size": int(sizes.min()) if len(sizes) else 0,
+            "max_equiv_class_size": int(sizes.max()) if len(sizes) else 0,
         }
