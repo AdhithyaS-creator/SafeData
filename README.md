@@ -24,7 +24,7 @@ The adversary knows the QID values of a target (for example from a voter roll or
 - **Re-identification risk metrics**: equivalence classes, uniqueness ratio, and min/avg/max class size.
 - **k-anonymity**: generalisation (age binning, country grouping) followed by optional suppression of equivalence classes smaller than *k*.
 - **Distinct l-diversity**: removes QID groups that contain fewer than *L* distinct values of the sensitive attribute, which defends against homogeneity (attribute-disclosure) attacks.
-- **Utility measurement**: suppression rate, total-variation distance for categorical columns, and relative mean/std error for numeric columns.
+- **Utility measurement**: income-model accuracy, information loss, suppression rate, total-variation distance for categorical columns, and relative mean/std error for numeric columns.
 - **Three QID modes**: *policy* (a realistic release policy), *full* (worst-case stress test using every candidate attribute) and *custom*.
 - **Attack simulation**: linkage, homogeneity and background-knowledge attacks run against the released data.
 - **Interactive dashboard (Streamlit)**: choose QIDs, adjust *k*, toggle l-diversity, compare before/after metrics, and download the anonymised CSV.
@@ -102,7 +102,7 @@ Each extra level of L withstands one more fact.
 
 **What distinct l-diversity misses.** It counts values, not how common they are. Even with L = 2, an attacker can state the true income of 30.7% of people with at least 90% confidence (35.6% without it). Entropy l-diversity and t-closeness target this gap.
 
-### Limits of this test
+### Limits of the attacks
 
 - The register is simulated from the Adult data itself, because no real identified list exists for it. It has no errors or outdated entries, which favours the attacker.
 - Adult has no ZIP code. We did not invent one, so this is not a copy of Sweeney's ZIP, birth date and sex attack.
@@ -114,6 +114,46 @@ Full results are in [`results/`](results/). To reproduce them:
 python -m scripts.run_attacks
 ```
 
+## What privacy costs
+
+`scripts/run_utility.py` publishes 70% of people, trains an income model on each release, and tests it on the other 30%. The test people are the same for every release and are never suppressed. Privacy is measured on the same releases with the linkage attack above.
+
+![Privacy against usefulness](docs/privacy_utility.png)
+
+Means of 10 random splits, with a gradient boosting model. Always guessing ≤50K is right 75.9% of the time.
+
+| Release | Re-identified (attacker knows 8 facts) | Records removed | Information lost | Accuracy | ROC AUC |
+|---|---|---|---|---|---|
+| Raw | 57.7% | 0% | 0% | 87.3% | 0.9275 |
+| 4 columns, k = 5 | 31.6% | 1.4% | 2.9% | 87.2% | 0.9266 |
+| 4 columns, k = 5, L = 2 | 28.0% | 9.0% | 10.3% | 87.2% | 0.9265 |
+| 6 columns, k = 5 | 17.9% | 20.9% | 21.8% | 87.0% | 0.9242 |
+| 8 columns, k = 2 | 0% | 36.9% | 37.7% | 86.8% | 0.9224 |
+| 8 columns, k = 5 | 0% | 59.1% | 59.5% | 86.5% | 0.9145 |
+| 8 columns, k = 20 | 0% | 82.0% | 82.2% | 85.5% | 0.8986 |
+
+The 6 columns are the policy QIDs plus marital status and occupation; the 8 columns add race and hours per week. *Information lost* is Iyengar's Loss Metric, from 0 (published exactly) to 1 (nothing left), averaged over all 13 columns. Logistic regression gives the same pattern; see [`results/utility.csv`](results/utility.csv).
+
+- **The model barely suffers.** Even with 59% of the records gone, accuracy falls by less than one point. Income follows common patterns, and enough common records survive to learn them.
+- **That is a misleading measure of usefulness.** Suppression removes rare people first, and a model scored on everyone hardly shows it.
+
+Share of each group deleted at k = 5:
+
+| Group | 4 columns | 6 columns | 8 columns |
+|---|---|---|---|
+| Born in the US | 0.4% | 15.2% | 55.0% |
+| Born elsewhere | 5.5% | 66.2% | 94.7% |
+| White | 1.2% | 18.9% | 54.2% |
+| Black | 1.6% | 27.4% | 83.5% |
+| Asian or Pacific Islander | 4.5% | 47.1% | 96.5% |
+| American Indian or Eskimo | 0.5% | 21.6% | 100% |
+
+At 8 columns the release would suit a general income model but not any study of minorities or migrants. Suppression is a poor tool at this level: better generalisation of hours, occupation and country, or differential privacy, would be the next thing to try.
+
+```bash
+python -m scripts.run_utility    # about 3 minutes
+```
+
 ## Project structure
 
 ```
@@ -121,6 +161,7 @@ SafeData/
 ├── app/dashboard.py          # Streamlit dashboard
 ├── scripts/run_profiler.py   # Interactive CLI pipeline
 ├── scripts/run_attacks.py    # Attacks the release, writes results/ and the chart
+├── scripts/run_utility.py    # Income model and information loss against privacy
 ├── safedata/attacks/
 │   ├── linkage.py            # Re-identification against an outside register
 │   └── inference.py          # Homogeneity and background-knowledge attacks
@@ -131,7 +172,8 @@ SafeData/
 │   ├── risk.py               # Equivalence-class re-identification risk
 │   ├── kanon.py              # k-anonymity (generalisation + suppression)
 │   ├── ldiversity.py         # Distinct l-diversity
-│   └── utility.py            # Utility metrics
+│   ├── income_model.py       # Trains on a release, tests on held-out people
+│   └── utility.py            # Utility metrics, including information loss
 ├── tests/                    # pytest suite, run by GitHub Actions
 ├── tools/download_adult.py   # Fetches and cleans the UCI Adult dataset
 └── data/adult.csv
@@ -184,7 +226,8 @@ The full SafeData design also includes components that are **not yet implemented
 3. N. Li, T. Li, S. Venkatasubramanian, "t-Closeness: Privacy beyond k-anonymity and ℓ-diversity," *ICDE*, 2007.
 4. C. Dwork, "Differential privacy," *ICALP*, 2006.
 5. L. Sweeney, "Simple demographics often identify people uniquely," CMU Data Privacy Working Paper 3, 2000.
-6. UCI Machine Learning Repository, [Adult dataset](https://archive.ics.uci.edu/ml/datasets/adult).
+6. V. Iyengar, "Transforming data to satisfy privacy constraints," *KDD*, 2002.
+7. UCI Machine Learning Repository, [Adult dataset](https://archive.ics.uci.edu/ml/datasets/adult).
 
 ## Author
 
