@@ -90,3 +90,43 @@ def numeric_mean_std_error(
         "mean_rel_error": float(mean_rel_error),
         "std_rel_error": float(std_rel_error),
     }
+
+
+def information_loss(
+    df_raw: pd.DataFrame,
+    df_general: pd.DataFrame,
+    released: pd.Index,
+) -> float:
+    """
+    Loss Metric (Iyengar, 2002), averaged over every cell of the table.
+
+    0.0  -> every value published exactly
+    1.0  -> nothing left
+
+    A cell costs the share of its column's domain that the published value
+    covers: (max - min) / column range for numbers, and
+    (values covered - 1) / (values in column - 1) for categories.
+    A suppressed record costs 1 in every column.
+
+    df_raw and df_general hold the same people before suppression.
+    released is the index of the records that were published.
+    """
+    kept = df_general.index.isin(released)
+    if len(df_raw) == 0:
+        return 0.0
+
+    losses = []
+    for col in df_raw.columns:
+        raw = df_raw[col]
+        groups = raw.groupby(df_general[col], observed=True)
+        if pd.api.types.is_numeric_dtype(raw):
+            width = groups.max() - groups.min()
+            domain = raw.max() - raw.min()
+        else:
+            width = groups.nunique() - 1
+            domain = raw.nunique() - 1
+        cost = df_general[col].astype(object).map(width / domain if domain else width * 0.0)
+        # A missing value was missing before too, so publishing it costs nothing.
+        cost = cost.astype(float).fillna(0.0).to_numpy()
+        losses.append(np.where(kept, cost, 1.0).mean())
+    return float(np.mean(losses))
