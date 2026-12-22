@@ -23,12 +23,12 @@ The adversary knows the QID values of a target (for example from a voter roll or
 - **QID risk analysis**: sorts candidate columns into *strong*, *weak* and *avoid* QIDs, and ranks them by uniqueness (re-identification risk).
 - **Re-identification risk metrics**: equivalence classes, uniqueness ratio, and min/avg/max class size.
 - **k-anonymity**: generalisation (age binning, country grouping) followed by optional suppression of equivalence classes smaller than *k*.
-- **Mondrian k-anonymity**: adaptive ranges instead of deletion, with optional l-diversity built into the splits (Python API; not in the dashboard yet).
+- **Mondrian k-anonymity**: adaptive ranges instead of deletion, with optional l-diversity built into the splits.
 - **Distinct l-diversity**: removes QID groups that contain fewer than *L* distinct values of the sensitive attribute, which defends against homogeneity (attribute-disclosure) attacks.
 - **Utility measurement**: income-model accuracy, information loss, suppression rate, total-variation distance for categorical columns, and relative mean/std error for numeric columns.
-- **Three QID modes**: *policy* (a realistic release policy), *full* (worst-case stress test using every candidate attribute) and *custom*.
+- **QID modes**: *policy* (four basic columns), *full* (worst-case stress test using every candidate attribute), *custom*, and in the dashboard *all except income* (the strongest setting with Mondrian and l-diversity).
 - **Attack simulation**: linkage, homogeneity and background-knowledge attacks run against the released data.
-- **Interactive dashboard (Streamlit)**: choose QIDs, adjust *k*, toggle l-diversity, compare before/after metrics, and download the anonymised CSV.
+- **Interactive dashboard (Streamlit)**: choose QIDs and method, adjust *k*, toggle l-diversity, compare the two methods side by side, and download the anonymised CSV.
 - **CLI pipeline**: the same analysis from the terminal, for benchmarking.
 
 ## Design principles
@@ -61,7 +61,9 @@ Missing values count as a value of their own, so a record with an unknown countr
 
 With every attribute treated as a QID, **79.8% of records are unique** on the raw data. To reach *k* = 5, 78% of records have to be suppressed and the TV distance for education rises to 0.18. This shows why choosing QIDs is a policy decision: treating every column as identifying destroys the data's usefulness. (In this mode `income` is itself one of the QIDs, so l-diversity on income does not apply.)
 
-![Risk–utility explorer](docs/risk_utility.png)
+![Both methods compared in the dashboard](docs/risk_utility.png)
+
+*The dashboard comparing both methods with every column except income protected. It anonymises all 48,842 records, so its figures differ slightly from the 70% samples used in the experiments below.*
 
 ## Attacking our own output
 
