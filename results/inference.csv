@@ -1,0 +1,7 @@
+sensitive,k,L,records,certain_ruled_out_0,certain_ruled_out_1,certain_ruled_out_2,certain_ruled_out_3,confident_90
+income,5,1,48364,0.0699,1.0000,,,0.3556
+income,5,2,44985,0.0000,1.0000,,,0.3071
+occupation,5,1,48364,0.0010,0.0047,0.0108,0.0207,0.0026
+occupation,5,2,48316,0.0000,0.0038,0.0098,0.0197,0.0017
+occupation,5,3,48137,0.0000,0.0000,0.0061,0.0161,0.0000
+occupation,5,4,47819,0.0000,0.0000,0.0000,0.0100,0.0000

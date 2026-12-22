@@ -26,6 +26,7 @@ The adversary knows the QID values of a target (for example from a voter roll or
 - **Distinct l-diversity**: removes QID groups that contain fewer than *L* distinct values of the sensitive attribute, which defends against homogeneity (attribute-disclosure) attacks.
 - **Utility measurement**: suppression rate, total-variation distance for categorical columns, and relative mean/std error for numeric columns.
 - **Three QID modes**: *policy* (a realistic release policy), *full* (worst-case stress test using every candidate attribute) and *custom*.
+- **Attack simulation**: linkage, homogeneity and background-knowledge attacks run against the released data.
 - **Interactive dashboard (Streamlit)**: choose QIDs, adjust *k*, toggle l-diversity, compare before/after metrics, and download the anonymised CSV.
 - **CLI pipeline**: the same analysis from the terminal, for benchmarking.
 
@@ -49,7 +50,7 @@ On the raw data, 5,380 equivalence classes make **6.65% of records unique**.
 | 10 | 47,814 | 2.10% | 287 | 166.6 | 0% | 0.0119 | 0.0014 |
 | 20 | 46,715 | 4.35% | 209 | 223.5 | 0% | 0.0238 | 0.0022 |
 
-No record is unique **on these four columns** at any *k*, and the loss is small: at *k* = 10, 2.1% of records are removed and the education distribution shifts by 0.012. This says nothing about an attacker who also knows other columns, which are released unchanged.
+No record is unique **on these four columns** at any *k*, and the loss is small: at *k* = 10, 2.1% of records are removed and the education distribution shifts by 0.012. This says nothing about an attacker who also knows other columns; see [Attacking our own output](#attacking-our-own-output).
 
 Missing values count as a value of their own, so a record with an unknown country is grouped with similar unknowns rather than skipped or relabelled.
 
@@ -61,12 +62,68 @@ With every attribute treated as a QID, **79.8% of records are unique** on the ra
 
 ![Risk–utility explorer](docs/risk_utility.png)
 
+## Attacking our own output
+
+A *k*-anonymous table has no unique records on the chosen QIDs by construction, so checking that proves little. `scripts/run_attacks.py` attacks the release instead.
+
+### Linkage: can named people be matched to records?
+
+The attacker holds a register, like a voter roll, listing exact values for all 48,842 people. 70% of them are published. The attacker generalises the register the same way and looks for people with exactly one match.
+
+![Re-identification rate by attacker knowledge](docs/attacks.png)
+
+Published people correctly re-identified (mean of 10 random splits, standard deviation at most 0.3 points):
+
+| Attacker knows | Raw | k = 2 | k = 5 | k = 10 | k = 20 |
+|---|---|---|---|---|---|
+| The 4 policy QIDs | 6.9% | 0% | 0% | 0% | 0% |
+| … + marital status, occupation | 26.2% | 6.6% | 6.2% | 5.5% | 4.4% |
+| … + race, hours per week | 57.7% | 32.1% | 31.6% | 30.5% | 28.5% |
+
+- **The guarantee holds only for the columns it covers.** The other columns are released unchanged, and two extra facts are enough to re-identify 1 in 16 people at *k* = 5.
+- **Raising *k* barely helps** against a better-informed attacker. Choosing the right QIDs matters more than choosing a large *k*.
+- **Covering more columns works, at a price.** Adding marital status and occupation to the QIDs at *k* = 5 brings that attacker back to 0%, but suppression rises from 1.4% to 20.9%. The attacker who also knows race and hours still re-identifies 17.9%.
+- **A single match is not proof.** At *k* = 5, 77% to 88% of single matches are the right person. The rest are wrong: the target was never published or was suppressed, and the record belongs to someone similar.
+
+### Inference: can a sensitive value be learned without finding the record?
+
+**Homogeneity.** At *k* = 5, 7.0% of people are in a group where everyone has the same income, so knowing the group reveals it. Nearly all of these are ≤50K, which 76% of the dataset earns anyway. l-diversity with L = 2 brings this to 0%.
+
+**Background knowledge.** The attacker can also rule out some wrong values. Income has only two values, so ruling out one always gives the answer and l-diversity cannot help. Occupation has 14. This table shows the share of people with a recorded occupation for whom it is then certain, in the worst case where the attacker rules out the most useful values:
+
+| Values ruled out | k = 5 only | L = 2 | L = 3 | L = 4 |
+|---|---|---|---|---|
+| 0 | 0.10% | 0% | 0% | 0% |
+| 1 | 0.47% | 0.38% | 0% | 0% |
+| 2 | 1.08% | 0.98% | 0.61% | 0% |
+| 3 | 2.07% | 1.97% | 1.61% | 1.00% |
+
+Each extra level of L withstands one more fact.
+
+**What distinct l-diversity misses.** It counts values, not how common they are. Even with L = 2, an attacker can state the true income of 30.7% of people with at least 90% confidence (35.6% without it). Entropy l-diversity and t-closeness target this gap.
+
+### Limits of this test
+
+- The register is simulated from the Adult data itself, because no real identified list exists for it. It has no errors or outdated entries, which favours the attacker.
+- Adult has no ZIP code. We did not invent one, so this is not a copy of Sweeney's ZIP, birth date and sex attack.
+- People with a missing value in a column the attacker uses are counted as not re-identified.
+
+Full results are in [`results/`](results/). To reproduce them:
+
+```bash
+python -m scripts.run_attacks
+```
+
 ## Project structure
 
 ```
 SafeData/
 ├── app/dashboard.py          # Streamlit dashboard
 ├── scripts/run_profiler.py   # Interactive CLI pipeline
+├── scripts/run_attacks.py    # Attacks the release, writes results/ and the chart
+├── safedata/attacks/
+│   ├── linkage.py            # Re-identification against an outside register
+│   └── inference.py          # Homogeneity and background-knowledge attacks
 ├── safedata/core/
 │   ├── profiler.py           # Dataset profiling + QID suggestions
 │   ├── qid_selector.py       # Strong / weak / avoid QID classification
