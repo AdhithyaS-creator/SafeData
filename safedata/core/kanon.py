@@ -16,10 +16,11 @@ def generalise_age(df: pd.DataFrame, col: str = "age", bin_width: int = 10) -> p
 
     df = df.copy()
     max_age = int(df[col].max())
-    bins = list(range(0, max_age + bin_width, bin_width))
+    # Bins are closed on the left, [20, 30), so age 20 is labelled "20-29".
+    bins = list(range(0, max_age + bin_width + 1, bin_width))
     labels = [f"{b}-{b + bin_width - 1}" for b in bins[:-1]]
 
-    df[col] = pd.cut(df[col], bins=bins, labels=labels, include_lowest=True)
+    df[col] = pd.cut(df[col], bins=bins, labels=labels, right=False)
     return df
 
 
@@ -28,8 +29,9 @@ def generalise_native_country(df: pd.DataFrame, col: str = "native-country") -> 
         return df
 
     df = df.copy()
-    df[col] = df[col].apply(
-        lambda x: "United-States" if x == "United-States" else "Non-US"
+    # Missing stays missing: an unknown country is not evidence of "Non-US".
+    df[col] = df[col].where(
+        df[col].isna() | (df[col] == "United-States"), "Non-US"
     )
     return df
 
@@ -38,18 +40,10 @@ def _suppress_small_classes(df: pd.DataFrame, qids: List[str], k: int) -> pd.Dat
     if not qids:
         return df
 
-    df_work = df.dropna(subset=qids).copy()
-
-    if df_work.empty:
-        return df_work
-
-    df_work["_class_size"] = (
-        df_work.groupby(qids, observed=True)[qids[0]].transform("size")
-    )
-
-    df_suppressed = df_work[df_work["_class_size"] >= k].drop(columns="_class_size")
-
-    return df_suppressed
+    # A missing value is a QID value like any other, so records that share it
+    # form their own class instead of being dropped.
+    sizes = df.groupby(qids, observed=True, dropna=False)[qids[0]].transform("size")
+    return df[sizes >= k].copy()
 
 
 def enforce_k_anonymity(

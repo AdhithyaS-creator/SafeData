@@ -1,5 +1,7 @@
 # SafeData — Privacy & Utility Preserving Data Publishing Framework
 
+[![tests](https://github.com/AdhithyaS-creator/SafeData/actions/workflows/tests.yml/badge.svg)](https://github.com/AdhithyaS-creator/SafeData/actions/workflows/tests.yml)
+
 Removing names and IDs from a dataset is not enough to make it anonymous. Attackers can re-identify people by combining **quasi-identifiers (QIDs)** such as age, sex, education and country, and matching them against outside data. SafeData measures that risk, applies **k-anonymity** and **l-diversity** to reduce it, and reports how much analytical utility the anonymised data keeps. It was built with regulations like the GDPR and India's **Digital Personal Data Protection (DPDP) Act, 2023** in mind.
 
 ![SafeData dashboard](docs/dashboard.png)
@@ -38,21 +40,24 @@ The adversary knows the QID values of a target (for example from a voter roll or
 
 ### Policy QIDs: `age, sex, education, native-country`
 
-On the raw data, 4,923 equivalence classes make **6.08% of records unique**.
+On the raw data, 5,380 equivalence classes make **6.65% of records unique**.
 
 | k | Records kept | Suppressed | Equivalence classes | Avg class size | Unique records | TV distance (education) | TV distance (income) |
 |---|---|---|---|---|---|---|---|
-| 2 | 48,802 | 0.08% | 406 | 120.2 | 0% | 0.0005 | 0.0002 |
-| 5 | 48,607 | 0.48% | 338 | 143.8 | 0% | 0.0029 | 0.0007 |
-| 10 | 48,177 | 1.36% | 275 | 175.2 | 0% | 0.0087 | 0.0017 |
+| 2 | 48,740 | 0.21% | 504 | 96.7 | 0% | 0.0012 | 0.0003 |
+| 5 | 48,364 | 0.98% | 368 | 131.4 | 0% | 0.0058 | 0.0012 |
+| 10 | 47,814 | 2.10% | 287 | 166.6 | 0% | 0.0119 | 0.0014 |
+| 20 | 46,715 | 4.35% | 209 | 223.5 | 0% | 0.0238 | 0.0022 |
 
-Re-identification risk drops to zero at every *k* with very little loss: even at *k* = 10, fewer than 1.5% of records are removed and attribute distributions shift by less than 0.01.
+No record is unique **on these four columns** at any *k*, and the loss is small: at *k* = 10, 2.1% of records are removed and the education distribution shifts by 0.012. This says nothing about an attacker who also knows other columns, which are released unchanged.
 
-**Adding distinct l-diversity** (L = 2, sensitive attribute = `income`) on top of *k* = 5 removes another 4,004 records (8.7% of the original in total). Of the 549 QID groups, 309 contained a single income value, so anyone who knew a person's group would also know their income. k-anonymity alone does not prevent this.
+Missing values count as a value of their own, so a record with an unknown country is grouped with similar unknowns rather than skipped or relabelled.
+
+**Adding distinct l-diversity** (L = 2, sensitive attribute = `income`) on top of *k* = 5 removes another 3,379 records (7.9% of the original in total). Of the 368 QID groups, 95 contained a single income value, so anyone who knew a person's group would also know their income. k-anonymity alone does not prevent this.
 
 ### Full-QID stress test (all 13 attributes)
 
-With every attribute treated as a QID, **73.6% of records are unique** on the raw data. To reach *k* = 5, 79% of records have to be suppressed and the TV distance for education rises to 0.17. This shows why choosing QIDs is a policy decision: treating every column as identifying destroys the data's usefulness. (In this mode `income` is itself one of the QIDs, so l-diversity on income does not apply.)
+With every attribute treated as a QID, **79.8% of records are unique** on the raw data. To reach *k* = 5, 78% of records have to be suppressed and the TV distance for education rises to 0.18. This shows why choosing QIDs is a policy decision: treating every column as identifying destroys the data's usefulness. (In this mode `income` is itself one of the QIDs, so l-diversity on income does not apply.)
 
 ![Risk–utility explorer](docs/risk_utility.png)
 
@@ -70,6 +75,7 @@ SafeData/
 │   ├── kanon.py              # k-anonymity (generalisation + suppression)
 │   ├── ldiversity.py         # Distinct l-diversity
 │   └── utility.py            # Utility metrics
+├── tests/                    # pytest suite, run by GitHub Actions
 ├── tools/download_adult.py   # Fetches and cleans the UCI Adult dataset
 └── data/adult.csv
 ```
@@ -94,6 +100,13 @@ streamlit run app/dashboard.py
 
 ```bash
 python -m scripts.run_profiler
+```
+
+**Tests**
+
+```bash
+pip install -r requirements-dev.txt
+pytest
 ```
 
 The dataset is already in `data/adult.csv`. To download it again, run `python tools/download_adult.py`.
