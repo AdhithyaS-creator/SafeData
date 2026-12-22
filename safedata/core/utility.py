@@ -92,13 +92,13 @@ def numeric_mean_std_error(
     }
 
 
-def information_loss(
+def record_loss(
     df_raw: pd.DataFrame,
     df_general: pd.DataFrame,
     released: pd.Index,
-) -> float:
+) -> pd.Series:
     """
-    Loss Metric (Iyengar, 2002), averaged over every cell of the table.
+    Loss Metric (Iyengar, 2002) for each person, averaged over their columns.
 
     0.0  -> every value published exactly
     1.0  -> nothing left
@@ -112,21 +112,34 @@ def information_loss(
     released is the index of the records that were published.
     """
     kept = df_general.index.isin(released)
-    if len(df_raw) == 0:
-        return 0.0
-
     losses = []
     for col in df_raw.columns:
         raw = df_raw[col]
-        groups = raw.groupby(df_general[col], observed=True)
+        published = df_general[col].astype(object)
+        published = published.where(published.notna(), "Missing")
+        if not pd.api.types.is_numeric_dtype(raw):
+            # "Missing" is a value too: "Mexico | Missing" is vaguer than "Mexico".
+            raw = raw.astype(object).where(raw.notna(), "Missing")
+        groups = raw.groupby(published)
         if pd.api.types.is_numeric_dtype(raw):
             width = groups.max() - groups.min()
             domain = raw.max() - raw.min()
         else:
             width = groups.nunique() - 1
             domain = raw.nunique() - 1
-        cost = df_general[col].astype(object).map(width / domain if domain else width * 0.0)
-        # A missing value was missing before too, so publishing it costs nothing.
+        cost = published.map(width / domain if domain else width * 0.0)
+        # An unknown number has no width; it was missing before, so it costs nothing.
         cost = cost.astype(float).fillna(0.0).to_numpy()
-        losses.append(np.where(kept, cost, 1.0).mean())
-    return float(np.mean(losses))
+        losses.append(np.where(kept, cost, 1.0))
+    return pd.Series(np.mean(losses, axis=0), index=df_raw.index)
+
+
+def information_loss(
+    df_raw: pd.DataFrame,
+    df_general: pd.DataFrame,
+    released: pd.Index,
+) -> float:
+    """record_loss averaged over everyone, so over every cell of the table."""
+    if len(df_raw) == 0:
+        return 0.0
+    return float(record_loss(df_raw, df_general, released).mean())

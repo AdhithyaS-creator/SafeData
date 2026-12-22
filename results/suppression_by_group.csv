@@ -1,11 +1,11 @@
-attribute,group,4 columns,6 columns,8 columns
-birthplace,Non-US,0.0547,0.6622,0.9470
-birthplace,United-States,0.0044,0.1523,0.5495
-birthplace,Unknown,0.2773,0.8804,0.9939
-race,Amer-Indian-Eskimo,0.0055,0.2163,1.0000
-race,Asian-Pac-Islander,0.0453,0.4708,0.9650
-race,Black,0.0157,0.2739,0.8345
-race,Other,0.0357,0.4586,1.0000
-race,White,0.0120,0.1893,0.5416
-sex,Female,0.0211,0.2745,0.6919
-sex,Male,0.0097,0.1761,0.5412
+attribute,group,4 columns,6 columns,8 columns,12 columns
+birthplace,Non-US,0.0547,0.6622,0.9470,0.9852
+birthplace,United-States,0.0044,0.1523,0.5495,0.7633
+birthplace,Unknown,0.2773,0.8804,0.9939,1.0000
+race,Amer-Indian-Eskimo,0.0055,0.2163,1.0000,1.0000
+race,Asian-Pac-Islander,0.0453,0.4708,0.9650,0.9967
+race,Black,0.0157,0.2739,0.8345,0.9500
+race,Other,0.0357,0.4586,1.0000,1.0000
+race,White,0.0120,0.1893,0.5416,0.7558
+sex,Female,0.0211,0.2745,0.6919,0.8545
+sex,Male,0.0097,0.1761,0.5412,0.7526

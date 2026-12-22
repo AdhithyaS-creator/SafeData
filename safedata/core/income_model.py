@@ -3,8 +3,8 @@ Utility test: how well does a model trained on released data predict income
 for people it has never seen?
 
 The held-out people are never suppressed, so every release is scored on the
-same test set. Their age and country are generalised only to match the format
-the model was trained on.
+same test set. Their values are generalised only to match the format the model
+was trained on.
 """
 
 from typing import Dict
@@ -12,47 +12,47 @@ from typing import Dict
 import numpy as np
 import pandas as pd
 from pandas.api.types import is_numeric_dtype
-from sklearn.compose import make_column_transformer
 from sklearn.ensemble import HistGradientBoostingClassifier
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import accuracy_score, roc_auc_score
 from sklearn.pipeline import make_pipeline
-from sklearn.preprocessing import OneHotEncoder, OrdinalEncoder, StandardScaler
+from sklearn.preprocessing import StandardScaler
+
+from safedata.core.mondrian import MISSING, SEPARATOR
 
 TARGET = "income"
 POSITIVE = ">50K"
+NUMERIC = ["age", "hours-per-week", "capital-gain", "capital-loss"]
 
 
 def to_features(df: pd.DataFrame) -> pd.DataFrame:
     """
-    Turn an age bin such as "30-39" into its midpoint, so the model has the
-    same shape on raw and generalised data. Missing categories become a value.
+    Turn any release into numbers the same way, so only the data differs.
+
+    A range such as "30-39" becomes its midpoint. A category becomes 0/1
+    columns, and a list such as "Bachelors | Masters" shares the 1 equally.
     """
-    X = df.drop(columns=TARGET)
-    if not is_numeric_dtype(X["age"]):
-        bounds = X["age"].astype(str).str.split("-", expand=True).astype(float)
-        X["age"] = bounds.mean(axis=1)
-    text = X.columns[[not is_numeric_dtype(t) for t in X.dtypes]]
-    X[text] = X[text].astype(object).where(X[text].notna(), "Missing")
-    return X
+    parts = []
+    for col in df.columns.drop(TARGET):
+        values = df[col]
+        if col in NUMERIC:
+            if not is_numeric_dtype(values):
+                bounds = values.astype(str).str.split("-", expand=True).astype(float)
+                values = bounds.mean(axis=1)
+            parts.append(values.astype(float).rename(col))
+            continue
+        text = values.astype(object).where(values.notna(), MISSING)
+        distinct = pd.Series(text.unique())
+        shares = distinct.str.get_dummies(SEPARATOR).astype(float)
+        shares = shares.div(shares.sum(axis=1), axis=0).set_axis(distinct)
+        parts.append(shares.loc[text].set_axis(df.index).add_prefix(f"{col}="))
+    return pd.concat(parts, axis=1)
 
 
-def _models(X: pd.DataFrame) -> Dict[str, object]:
-    numeric = [c for c in X if is_numeric_dtype(X[c])]
-    text = [c for c in X if c not in numeric]
-    ordinal = OrdinalEncoder(handle_unknown="use_encoded_value", unknown_value=-1)
+def _models() -> Dict[str, object]:
     return {
-        "logistic": make_pipeline(
-            make_column_transformer(
-                (StandardScaler(), numeric),
-                (OneHotEncoder(handle_unknown="ignore"), text),
-            ),
-            LogisticRegression(max_iter=1000),
-        ),
-        "boosting": make_pipeline(
-            make_column_transformer((ordinal, text), remainder="passthrough"),
-            HistGradientBoostingClassifier(random_state=0),
-        ),
+        "logistic": make_pipeline(StandardScaler(), LogisticRegression(max_iter=1000)),
+        "boosting": HistGradientBoostingClassifier(random_state=0),
     }
 
 
@@ -65,10 +65,11 @@ def score_release(
     subgroup marks test people to score separately as well.
     """
     X, y = to_features(train), train[TARGET] == POSITIVE
-    X_test, y_test = to_features(test), test[TARGET] == POSITIVE
+    X_test = to_features(test).reindex(columns=X.columns, fill_value=0.0)
+    y_test = test[TARGET] == POSITIVE
 
     out = {"baseline_accuracy": float(1 - np.mean(y_test))}
-    for name, model in _models(X).items():
+    for name, model in _models().items():
         p = model.fit(X, y).predict_proba(X_test)[:, 1]
         out[f"{name}_accuracy"] = accuracy_score(y_test, p >= 0.5)
         out[f"{name}_auc"] = roc_auc_score(y_test, p)
