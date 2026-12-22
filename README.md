@@ -23,6 +23,7 @@ The adversary knows the QID values of a target (for example from a voter roll or
 - **QID risk analysis**: sorts candidate columns into *strong*, *weak* and *avoid* QIDs, and ranks them by uniqueness (re-identification risk).
 - **Re-identification risk metrics**: equivalence classes, uniqueness ratio, and min/avg/max class size.
 - **k-anonymity**: generalisation (age binning, country grouping) followed by optional suppression of equivalence classes smaller than *k*.
+- **Mondrian k-anonymity**: adaptive ranges instead of deletion, with optional l-diversity built into the splits (Python API; not in the dashboard yet).
 - **Distinct l-diversity**: removes QID groups that contain fewer than *L* distinct values of the sensitive attribute, which defends against homogeneity (attribute-disclosure) attacks.
 - **Utility measurement**: income-model accuracy, information loss, suppression rate, total-variation distance for categorical columns, and relative mean/std error for numeric columns.
 - **Three QID modes**: *policy* (a realistic release policy), *full* (worst-case stress test using every candidate attribute) and *custom*.
@@ -33,7 +34,7 @@ The adversary knows the QID values of a target (for example from a voter roll or
 ## Design principles
 
 1. **Transform before deleting.** Generalisation runs first, and suppression only removes the records that generalisation could not protect.
-2. **Suppress selectively.** Only equivalence classes that break the constraint are removed. There is no blanket deletion.
+2. **Suppress selectively.** (Mondrian avoids suppression altogether.) Only equivalence classes that break the constraint are removed. There is no blanket deletion.
 3. **Layer the protection.** k-anonymity addresses *identity* disclosure, and l-diversity addresses *attribute* disclosure.
 4. **Let the data drive QID choice.** QIDs are suggested from statistics (cardinality, missingness), but the final choice stays a policy decision made by the user.
 
@@ -114,7 +115,7 @@ Full results are in [`results/`](results/). To reproduce them:
 python -m scripts.run_attacks
 ```
 
-## What privacy costs
+## What privacy costs when rare records are deleted
 
 `scripts/run_utility.py` publishes 70% of people, trains an income model on each release, and tests it on the other 30%. The test people are the same for every release and are never suppressed. Privacy is measured on the same releases with the linkage attack above.
 
@@ -124,13 +125,13 @@ Means of 10 random splits, with a gradient boosting model. Always guessing ≤50
 
 | Release | Re-identified (attacker knows 8 facts) | Records removed | Information lost | Accuracy | ROC AUC |
 |---|---|---|---|---|---|
-| Raw | 57.7% | 0% | 0% | 87.3% | 0.9275 |
-| 4 columns, k = 5 | 31.6% | 1.4% | 2.9% | 87.2% | 0.9266 |
-| 4 columns, k = 5, L = 2 | 28.0% | 9.0% | 10.3% | 87.2% | 0.9265 |
-| 6 columns, k = 5 | 17.9% | 20.9% | 21.8% | 87.0% | 0.9242 |
-| 8 columns, k = 2 | 0% | 36.9% | 37.7% | 86.8% | 0.9224 |
-| 8 columns, k = 5 | 0% | 59.1% | 59.5% | 86.5% | 0.9145 |
-| 8 columns, k = 20 | 0% | 82.0% | 82.2% | 85.5% | 0.8986 |
+| Raw | 57.7% | 0% | 0% | 87.3% | 0.9280 |
+| 4 columns, k = 5 | 31.6% | 1.4% | 2.8% | 87.2% | 0.9273 |
+| 4 columns, k = 5, L = 2 | 28.0% | 9.0% | 10.3% | 87.2% | 0.9268 |
+| 6 columns, k = 5 | 17.9% | 20.9% | 21.8% | 87.0% | 0.9244 |
+| 8 columns, k = 2 | 0% | 36.9% | 37.7% | 86.8% | 0.9233 |
+| 8 columns, k = 5 | 0% | 59.1% | 59.5% | 86.5% | 0.9163 |
+| 8 columns, k = 20 | 0% | 82.0% | 82.2% | 84.2% | 0.8974 |
 
 The 6 columns are the policy QIDs plus marital status and occupation; the 8 columns add race and hours per week. *Information lost* is Iyengar's Loss Metric, from 0 (published exactly) to 1 (nothing left), averaged over all 13 columns. Logistic regression gives the same pattern; see [`results/utility.csv`](results/utility.csv).
 
@@ -148,10 +149,36 @@ Share of each group deleted at k = 5:
 | Asian or Pacific Islander | 4.5% | 47.1% | 96.5% |
 | American Indian or Eskimo | 0.5% | 21.6% | 100% |
 
-At 8 columns the release would suit a general income model but not any study of minorities or migrants. Suppression is a poor tool at this level: better generalisation of hours, occupation and country, or differential privacy, would be the next thing to try.
+At 8 columns the release would suit a general income model but not any study of minorities or migrants.
+
+## Mondrian: broader groups instead of deletion
+
+The method above uses fixed 10-year age bins and US / Non-US, then deletes whoever does not fit. [`mondrian.py`](safedata/core/mondrian.py) starts with everyone in one group and keeps splitting it in two while both halves have at least *k* people. Each group is published as the range it covers, such as `36-37` or `Bachelors | Masters`. Common people get tight ranges, rare people get wide ones, and nobody is deleted.
+
+![Information lost by group](docs/methods.png)
+
+Both methods at *k* = 5 with L = 2, so that no group shares a single income. Same people, attacker and test set; means of 10 splits:
+
+| Columns protected | Method | Records removed | Information lost | Re-identified (8 facts known) | Re-identified (12 facts known) | Accuracy | ROC AUC |
+|---|---|---|---|---|---|---|---|
+| 4 | Delete | 9.0% | 10.3% | 28.0% | 47.7% | 87.2% | 0.9268 |
+| 4 | Mondrian | 0% | 0.5% | 52.4% | 70.4% | 87.2% | 0.9269 |
+| 8 | Delete | 73.3% | 73.5% | 0% | 6.0% | 86.2% | 0.9119 |
+| 8 | Mondrian | 0% | 6.6% | 0% | 23.6% | 86.9% | 0.9208 |
+| 12 | Delete | 87.3% | 87.4% | 0% | 0% | 82.1% | 0.8512 |
+| 12 | Mondrian | 0% | 14.0% | 0% | 0% | 84.5% | 0.8895 |
+
+The 12 columns are everything except income. On raw data, an attacker who knows them re-identifies 74.0% of people.
+
+- **Mondrian makes it practical to protect every column.** With all 12 protected, nobody is singled out, nobody's income is certain and nobody is deleted. The price is 2.8 points of accuracy (87.3% to 84.5%, where guessing gives 75.9%).
+- **It is worse when too few columns are protected.** It keeps more detail and deletes nobody, so an attacker who knows more than the protected columns re-identifies more people. With 4 columns, 52.4% are re-identified against 28.0%.
+- **It needs l-diversity.** Its groups are small and similar, so without L = 2 many share one income: 48.5% of people are exposed at 8 columns, against 14.1% with deletion. Mondrian builds the L = 2 rule into its splits, so this still costs no records.
+- **Rare groups still pay more,** but far less. At 8 columns without l-diversity, people born outside the US lose 4.1% of their information, against 2.1% for US-born people.
+
+The linkage attack understands ranges: a 22-year-old matches `21-23`. Its result is checked against a brute-force match in the tests. "Nobody singled out" means every match is ambiguous, not that the attacker learns nothing: with 12 facts they can still narrow a person down to a small group. Held-out people are placed in Mondrian's groups before scoring, as an analyst using the release would have to do.
 
 ```bash
-python -m scripts.run_utility    # about 3 minutes
+python -m scripts.run_utility    # about 12 minutes on 2 cores
 ```
 
 ## Project structure
@@ -172,6 +199,7 @@ SafeData/
 │   ├── risk.py               # Equivalence-class re-identification risk
 │   ├── kanon.py              # k-anonymity (generalisation + suppression)
 │   ├── ldiversity.py         # Distinct l-diversity
+│   ├── mondrian.py           # Mondrian k-anonymity, with optional l-diversity
 │   ├── income_model.py       # Trains on a release, tests on held-out people
 │   └── utility.py            # Utility metrics, including information loss
 ├── tests/                    # pytest suite, run by GitHub Actions
@@ -214,7 +242,7 @@ The dataset is already in `data/adult.csv`. To download it again, run `python to
 
 The full SafeData design also includes components that are **not yet implemented** in this repository:
 
-- **Generalisation lattice builder**: configurable hierarchies for any dataset (e.g. 32 → 30–35 → 30–40), with a search for the transformation that meets *k*/*L*/*t* at minimum information loss. Today's generalisation rules are specific to the Adult dataset.
+- **Generalisation lattice builder**: configurable hierarchies for any dataset (e.g. 32 → 30–35 → 30–40), with a search for the transformation that meets *k*/*L*/*t* at minimum information loss. The fixed bins and Mondrian's category order are specific to the Adult dataset.
 - **t-closeness** and entropy l-diversity, for skewed sensitive attributes.
 - **Differential privacy engine** (Laplace/Gaussian mechanisms) with a **privacy-budget accountant** that tracks ε and δ across queries.
 - **Federated analysis sandbox** with a query validator (whitelisted COUNT/SUM/AVG/GROUP BY), so researchers get only DP-protected aggregates and raw data never leaves the custodian.
@@ -227,7 +255,8 @@ The full SafeData design also includes components that are **not yet implemented
 4. C. Dwork, "Differential privacy," *ICALP*, 2006.
 5. L. Sweeney, "Simple demographics often identify people uniquely," CMU Data Privacy Working Paper 3, 2000.
 6. V. Iyengar, "Transforming data to satisfy privacy constraints," *KDD*, 2002.
-7. UCI Machine Learning Repository, [Adult dataset](https://archive.ics.uci.edu/ml/datasets/adult).
+7. K. LeFevre, D. DeWitt, R. Ramakrishnan, "Mondrian multidimensional k-anonymity," *ICDE*, 2006.
+8. UCI Machine Learning Repository, [Adult dataset](https://archive.ics.uci.edu/ml/datasets/adult).
 
 ## Author
 

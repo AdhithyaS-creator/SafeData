@@ -1,11 +1,15 @@
 """
-Measure what each release costs in usefulness, next to what it buys in privacy.
+Measure what each release costs in usefulness, next to what it buys in privacy,
+for both anonymisation methods.
 
     python -m scripts.run_utility
 
-Writes results/utility.csv, results/suppression_by_group.csv and
-docs/privacy_utility.png. Seeds are fixed, so the numbers are reproducible.
+Writes results/utility.csv, results/suppression_by_group.csv,
+results/loss_by_group.csv, docs/privacy_utility.png and docs/methods.png.
+Seeds are fixed, so the numbers are reproducible.
 """
+
+from concurrent.futures import ProcessPoolExecutor
 
 import matplotlib
 
@@ -13,14 +17,28 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import pandas as pd
 
-from safedata.attacks.linkage import linkage_attack, split_population
+from safedata.attacks.inference import exposed_share
+from safedata.attacks.linkage import (
+    linkage_attack,
+    range_linkage_attack,
+    split_population,
+)
 from safedata.core.income_model import score_release
 from safedata.core.kanon import enforce_k_anonymity, generalise
 from safedata.core.ldiversity import enforce_l_diversity
-from safedata.core.utility import information_loss
+from safedata.core.mondrian import Mondrian
+from safedata.core.utility import information_loss, record_loss
 from scripts.run_attacks import KS, POLICY, ROOT, WIDER, WIDEST
 
-PROTECTED = {"4 columns": POLICY, "6 columns": WIDER, "8 columns": WIDEST}
+EVERYTHING = WIDEST + [
+    "workclass", "relationship", "capital-gain", "capital-loss"
+]
+PROTECTED = {
+    "4 columns": POLICY,
+    "6 columns": WIDER,
+    "8 columns": WIDEST,
+    "12 columns": EVERYTHING,
+}
 SEEDS = range(10)
 
 
@@ -28,53 +46,120 @@ def birthplace(df: pd.DataFrame) -> pd.Series:
     return generalise(df)["native-country"].fillna("Unknown")
 
 
-def suppressed_by_group(people: pd.DataFrame, release: pd.DataFrame) -> pd.Series:
-    """Share of each group that was deleted from the release."""
-    gone = pd.Series(~people.index.isin(release.index), index=people.index)
+def by_group(people: pd.DataFrame, values: pd.Series) -> pd.Series:
+    """Mean of a per-person value within each group."""
     groups = {"birthplace": birthplace(people), "race": people["race"], "sex": people["sex"]}
-    return pd.concat({name: gone.groupby(g).mean() for name, g in groups.items()})
+    return pd.concat({name: values.groupby(g).mean() for name, g in groups.items()})
 
 
-def run_seed(df: pd.DataFrame, seed: int) -> tuple:
+def run_seed(seed: int) -> tuple:
+    df = pd.read_csv(ROOT / "data" / "adult.csv")
     people, register = split_population(df, seed=seed)
     held_out = df.drop(people.index)
-    general = generalise(people)
-
-    releases = [("raw", 0, 1, people)]
-    for name, qids in PROTECTED.items():
-        for k in KS:
-            releases.append((name, k, 1, enforce_k_anonymity(people, qids, k)))
-    k5 = enforce_k_anonymity(people, POLICY, 5)
-    releases.append(
-        ("4 columns", 5, 2, enforce_l_diversity(k5, POLICY, "income", L=2)[0])
-    )
-
-    rows, by_group = [], {}
+    n = len(people)
     born_abroad = birthplace(held_out) == "Non-US"
-    for name, k, level, release in releases:
-        raw = name == "raw"
-        reg = register if raw else generalise(register)
-        n = len(people)
+    rows, deleted, loss = [], {}, {}
+
+    def record(method, name, k, level, release, general, test, attack):
+        """general: everyone in the release's format, before any deletion."""
+        scores = score_release(release, test, born_abroad)
         rows.append(
             {
-                "seed": seed,
-                "protected": name,
-                "k": k,
-                "L": level,
+                "seed": seed, "method": method, "protected": name, "k": k, "L": level,
                 "suppressed": 1 - len(release) / n,
-                "information_loss": information_loss(
-                    people, people if raw else general, release.index
-                ),
-                "reid_6_known": linkage_attack(release, reg, WIDER, n)["reid_rate"],
-                "reid_8_known": linkage_attack(release, reg, WIDEST, n)["reid_rate"],
-                **score_release(
-                    release, held_out if raw else generalise(held_out), born_abroad
-                ),
+                "information_loss": information_loss(people, general, release.index),
+                "reid_6_known": attack(release, WIDER),
+                "reid_8_known": attack(release, WIDEST),
+                "reid_12_known": attack(release, EVERYTHING),
+                # Share of everyone, like the rates above: deleted people are safe.
+                "income_certain": exposed_share(release, PROTECTED[name], "income")
+                * len(release) / n,
+                **scores,
             }
         )
-        if k == 5 and level == 1:
-            by_group[name] = suppressed_by_group(people, release)
-    return rows, pd.DataFrame(by_group)
+
+    def exact_attack(reg):
+        return lambda release, known: linkage_attack(release, reg, known, n)["reid_rate"]
+
+    raw_attack = exact_attack(register)
+    record("raw", "4 columns", 0, 1, people, people, held_out, raw_attack)
+
+    general, test = generalise(people), generalise(held_out)
+    attack = exact_attack(generalise(register))
+    for name, qids in PROTECTED.items():
+        for k in KS if name != "12 columns" else [5]:
+            release = enforce_k_anonymity(people, qids, k)
+            record("suppression", name, k, 1, release, general, test, attack)
+            if k == 5:
+                gone = pd.Series(~people.index.isin(release.index), index=people.index)
+                deleted[name] = by_group(people, gone)
+                diverse, _ = enforce_l_diversity(release, qids, "income", L=2)
+                record("suppression", name, k, 2, diverse, general, test, attack)
+                if name == "8 columns":
+                    lost = record_loss(people, general, release.index)
+                    loss["suppression"] = by_group(people, lost)
+
+    for name, qids in PROTECTED.items():
+        def range_attack(release, known, qids=qids):
+            return range_linkage_attack(release, register, known, qids, n)["reid_rate"]
+
+        settings = [(k, 1) for k in (KS if name == "8 columns" else [5])] + [(5, 2)]
+        for k, level in settings:
+            model = Mondrian(qids, k, "income" if level > 1 else None, level).fit(people)
+            release = model.release()
+            record("mondrian", name, k, level, release, release,
+                   model.generalise(held_out), range_attack)
+            if name == "8 columns" and k == 5:
+                lost = record_loss(people, release, release.index)
+                loss[f"mondrian_L{level}"] = by_group(people, lost)
+    return rows, pd.DataFrame(deleted), pd.DataFrame(loss)
+
+
+def average(tables: list) -> pd.DataFrame:
+    out = pd.concat(tables).groupby(level=[0, 1]).mean()
+    out.index.names = ["attribute", "group"]
+    return out
+
+
+def plot_methods(loss: pd.DataFrame, path) -> None:
+    ink, muted, grid = "#191919", "#666666", "#e5e5e5"
+    groups = {
+        "Born in the US": ("birthplace", "United-States"),
+        "Born elsewhere": ("birthplace", "Non-US"),
+        "White": ("race", "White"),
+        "Black": ("race", "Black"),
+        "Asian or Pacific Islander": ("race", "Asian-Pac-Islander"),
+        "American Indian or Eskimo": ("race", "Amer-Indian-Eskimo"),
+    }
+    plt.rcParams["font.family"] = "DejaVu Sans"
+    fig, ax = plt.subplots(figsize=(9, 5.2), dpi=160, facecolor="#ffffff")
+    bars = [("suppression", "#257de0", "Delete rare records", -0.19),
+            ("mondrian_L1", "#f47230", "Mondrian", 0.19)]
+    for col, colour, label, shift in bars:
+        values = [loss.loc[key, col] * 100 for key in groups.values()]
+        y = [i + shift for i in range(len(groups))]
+        ax.barh(y, values, height=0.34, color=colour, label=label, zorder=3)
+        for yi, v in zip(y, values):
+            ax.annotate(f"{v:.1f}%", (v, yi), xytext=(5, 0), textcoords="offset points",
+                        va="center", color=ink, fontsize=9)
+    ax.set_yticks(range(len(groups)), list(groups))
+    ax.invert_yaxis()
+    ax.set_xlim(0, 108)
+    ax.set_xticks(range(0, 101, 25), [f"{t}%" for t in range(0, 101, 25)])
+    ax.grid(axis="x", color=grid, lw=1)
+    ax.tick_params(length=0, colors=muted)
+    ax.tick_params(axis="y", labelcolor=ink)
+    for spine in ax.spines.values():
+        spine.set_visible(False)
+    fig.text(0.03, 0.94, "Mondrian keeps the people the old method deleted",
+             fontsize=13, weight="bold", color=ink)
+    fig.text(0.03, 0.89, "Information lost per person, 8 columns protected at k = 5",
+             fontsize=10, color=muted)
+    fig.legend(loc="upper left", bbox_to_anchor=(0.02, 0.875), ncol=2, frameon=False,
+               fontsize=9.5, labelcolor=ink)
+    fig.subplots_adjust(left=0.25, right=0.97, top=0.79, bottom=0.07)
+    fig.savefig(path)
+    plt.close(fig)
 
 
 def plot(out: pd.DataFrame, path) -> None:
@@ -86,8 +171,8 @@ def plot(out: pd.DataFrame, path) -> None:
     ]
     plt.rcParams["font.family"] = "DejaVu Sans"
     fig, axes = plt.subplots(1, 2, figsize=(11, 5.2), dpi=160, facecolor="#ffffff")
-    data = out[out["L"] == 1]
-    raw = data[data["protected"] == "raw"].iloc[0]
+    raw = out[out["method"] == "raw"].iloc[0]
+    data = out[(out["method"] == "suppression") & (out["L"] == 1)]
     for ax, (col, scale, title) in zip(axes, panels):
         for name, colour in colours.items():
             d = data[data["protected"] == name]
@@ -131,29 +216,30 @@ def plot(out: pd.DataFrame, path) -> None:
 
 
 def main() -> None:
-    df = pd.read_csv(ROOT / "data" / "adult.csv")
-    results = [run_seed(df, seed) for seed in SEEDS]
-    runs = pd.DataFrame([row for rows, _ in results for row in rows])
-    by_group = pd.concat([g for _, g in results]).groupby(level=[0, 1]).mean()
-    by_group.index.names = ["attribute", "group"]
-    by_group.to_csv(ROOT / "results" / "suppression_by_group.csv", float_format="%.4f")
-    keys = ["protected", "k", "L"]
-    grouped = runs.drop(columns="seed").groupby(keys, sort=False)
-    out = grouped.mean()
+    with ProcessPoolExecutor() as pool:
+        results = list(pool.map(run_seed, SEEDS))
+    runs = pd.DataFrame([row for rows, _, _ in results for row in rows])
+    deleted = average([d for _, d, _ in results])
+    loss = average([g for _, _, g in results])
 
     # Splits differ in difficulty, so compare each release with raw on its own split.
-    raw = runs[runs["protected"] == "raw"].set_index("seed")["boosting_auc"]
+    raw = runs[runs["method"] == "raw"].set_index("seed")["boosting_auc"]
     runs["auc_drop"] = runs["seed"].map(raw) - runs["boosting_auc"]
-    out["auc_drop"] = runs.groupby(keys, sort=False)["auc_drop"].mean()
-    out["auc_drop_sd"] = runs.groupby(keys, sort=False)["auc_drop"].std()
+    grouped = runs.drop(columns="seed").groupby(["method", "protected", "k", "L"], sort=False)
+    out = grouped.mean()
+    out["auc_drop_sd"] = grouped["auc_drop"].std()
     out = out.reset_index()
-    out.to_csv(ROOT / "results" / "utility.csv", index=False, float_format="%.4f")
-    plot(out, ROOT / "docs" / "privacy_utility.png")
+    out.loc[out["method"] == "raw", "protected"] = "none"
 
-    with pd.option_context("display.width", 250, "display.max_columns", None):
-        print(out.round(4).to_string(index=False))
-        print()
-        print(by_group.round(4).to_string())
+    results_dir = ROOT / "results"
+    out.to_csv(results_dir / "utility.csv", index=False, float_format="%.4f")
+    deleted.to_csv(results_dir / "suppression_by_group.csv", float_format="%.4f")
+    loss.to_csv(results_dir / "loss_by_group.csv", float_format="%.4f")
+    plot(out, ROOT / "docs" / "privacy_utility.png")
+    plot_methods(loss, ROOT / "docs" / "methods.png")
+
+    with pd.option_context("display.width", 300, "display.max_columns", None):
+        print(out.round(4).to_string(index=False), deleted.round(4), loss.round(4), sep="\n\n")
 
 
 if __name__ == "__main__":
