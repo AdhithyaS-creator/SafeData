@@ -36,6 +36,11 @@ def generalise_native_country(df: pd.DataFrame, col: str = "native-country") -> 
     return df
 
 
+def generalise(df: pd.DataFrame) -> pd.DataFrame:
+    """Apply every generalisation rule used for a release."""
+    return generalise_native_country(generalise_age(df, "age", bin_width=10))
+
+
 def _suppress_small_classes(df: pd.DataFrame, qids: List[str], k: int) -> pd.DataFrame:
     if not qids:
         return df
@@ -68,8 +73,7 @@ def enforce_k_anonymity(
         if (sizes < k).sum() == 0:
             break
 
-        df_k = generalise_age(df_k, "age", bin_width=10)
-        df_k = generalise_native_country(df_k, "native-country")
+        df_k = generalise(df_k)
 
     # --------- SUPPRESSION PHASE ---------
     if suppress:

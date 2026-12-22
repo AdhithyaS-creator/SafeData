@@ -1,0 +1,19 @@
+protected,k,attacker,suppressed,singled_out,correct,precision,reid_rate,expected_rate,reid_rate_sd
+raw,0,4 policy QIDs,0.0000,2731.4000,2370.5000,0.8679,0.0693,0.1165,0.0009
+raw,0,"+ marital status, occupation",0.0000,10542.7000,8952.5000,0.8492,0.2619,0.3951,0.0016
+raw,0,"+ race, hours per week",0.0000,21568.3000,19731.2000,0.9148,0.5771,0.6866,0.0018
+policy,2,4 policy QIDs,0.0032,0.0000,0.0000,,0.0000,0.0112,0.0000
+policy,2,"+ marital status, occupation",0.0032,2918.0000,2268.9000,0.7776,0.0664,0.1409,0.0004
+policy,2,"+ race, hours per week",0.0032,12477.1000,10982.8000,0.8802,0.3212,0.4346,0.0018
+policy,5,4 policy QIDs,0.0135,0.0000,0.0000,,0.0000,0.0087,0.0000
+policy,5,"+ marital status, occupation",0.0135,2738.1000,2104.2000,0.7685,0.0615,0.1357,0.0005
+policy,5,"+ race, hours per week",0.0135,12283.9000,10792.2000,0.8786,0.3157,0.4289,0.0019
+policy,10,4 policy QIDs,0.0290,0.0000,0.0000,,0.0000,0.0069,0.0000
+policy,10,"+ marital status, occupation",0.0290,2466.3000,1865.3000,0.7563,0.0546,0.1270,0.0004
+policy,10,"+ race, hours per week",0.0290,11923.5000,10444.2000,0.8759,0.3055,0.4183,0.0019
+policy,20,4 policy QIDs,0.0607,0.0000,0.0000,,0.0000,0.0049,0.0000
+policy,20,"+ marital status, occupation",0.0607,2022.3000,1500.5000,0.7420,0.0439,0.1117,0.0010
+policy,20,"+ race, hours per week",0.0607,11184.9000,9749.5000,0.8717,0.2852,0.3961,0.0026
+wider,5,4 policy QIDs,0.2087,0.0000,0.0000,,0.0000,0.0050,0.0000
+wider,5,"+ marital status, occupation",0.2087,0.0000,0.0000,,0.0000,0.0340,0.0000
+wider,5,"+ race, hours per week",0.2087,7184.4000,6105.7000,0.8499,0.1786,0.2779,0.0021
