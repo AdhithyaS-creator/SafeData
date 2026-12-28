@@ -27,9 +27,9 @@ The adversary knows the QID values of a target (for example from a voter roll or
 - **Distinct l-diversity**: removes QID groups that contain fewer than *L* distinct values of the sensitive attribute, which defends against homogeneity (attribute-disclosure) attacks.
 - **t-closeness** (Mondrian only): keeps each group's mix of sensitive values within a distance *t* of everyone's, which limits how confidently a value can be inferred.
 - **Utility measurement**: income-model accuracy, information loss, suppression rate, total-variation distance for categorical columns, and relative mean/std error for numeric columns.
-- **QID modes**: *policy* (four basic columns), *full* (worst-case stress test using every candidate attribute), *custom*, and in the dashboard *all except income* (the strongest setting with Mondrian and l-diversity).
+- **Choice of columns to protect**: in the dashboard, *Basic (4 columns)*, *All except income* (the strongest setting with Mondrian and l-diversity), *Every column (stress test)* and *Custom*. The command line calls these policy, full and custom, and does not offer *All except income*.
 - **Attack simulation**: linkage, homogeneity and background-knowledge attacks run against the released data, plus how confidently an attacker can infer income.
-- **Interactive dashboard (Streamlit)**: choose QIDs and method, adjust *k*, toggle l-diversity and t-closeness, compare the two methods side by side, and download the anonymised CSV.
+- **Interactive dashboard (Streamlit)**: choose the columns to protect, the method and the protection level, then see the headline figures, a chart and table comparing both methods, the columns left unprotected, and a preview to download as a CSV. Results stay on screen until the next run, and the CSV always matches them.
 - **CLI pipeline**: the same analysis from the terminal, for benchmarking.
 
 ## Design principles
@@ -64,7 +64,7 @@ With every attribute treated as a QID, **79.8% of records are unique** on the ra
 
 ![Both methods compared in the dashboard](docs/risk_utility.png)
 
-*The dashboard comparing both methods with every column except income protected. It anonymises all 48,842 records, so its figures differ slightly from the 70% samples used in the experiments below.*
+*The dashboard comparing both methods with every column except income protected, at k = 5 with L = 2, and t = 0.5 for Mondrian. It anonymises all 48,842 records, so its figures differ slightly from the 70% samples used in the experiments below.*
 
 ## Attacking our own output
 
