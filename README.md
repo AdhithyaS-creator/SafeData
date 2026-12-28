@@ -6,6 +6,8 @@ Removing names and IDs from a dataset is not enough to make it anonymous. Attack
 
 ![SafeData dashboard](docs/dashboard.png)
 
+*One person in the original data and in the Balanced release (12 columns protected, Mondrian, k = 5, L = 2, t = 0.5). They go from the only match to one of 15, but the attacker can still guess their income with 73% confidence.*
+
 ## Why this matters
 
 - **Massachusetts GIC (1997):** Latanya Sweeney re-identified Governor William Weld's "anonymised" hospital records by matching them to voter rolls on just ZIP code, birth date and sex.
@@ -27,9 +29,9 @@ The adversary knows the QID values of a target (for example from a voter roll or
 - **Distinct l-diversity**: removes QID groups that contain fewer than *L* distinct values of the sensitive attribute, which defends against homogeneity (attribute-disclosure) attacks.
 - **t-closeness** (Mondrian only): keeps each group's mix of sensitive values within a distance *t* of everyone's, which limits how confidently a value can be inferred.
 - **Utility measurement**: income-model accuracy, information loss, suppression rate, total-variation distance for categorical columns, and relative mean/std error for numeric columns.
-- **Choice of columns to protect**: in the dashboard, *Basic (4 columns)*, *All except income* (the strongest setting with Mondrian and l-diversity), *Every column (stress test)* and *Custom*. The command line calls these policy, full and custom, and does not offer *All except income*.
+- **Choice of columns to protect**: in the dashboard, under Fine-tune, *Basic (4 columns)*, *All except income* (the strongest setting with Mondrian and l-diversity), *Every column (stress test)* and *Custom*. The command line calls these policy, full and custom, and does not offer *All except income*.
 - **Attack simulation**: linkage, row-order, homogeneity and background-knowledge attacks run against the released data, plus how confidently an attacker can infer income.
-- **Interactive dashboard (Streamlit)**: choose the columns to protect, the method and the protection level, then see the headline figures, a chart and table comparing both methods, the columns left unprotected, and a preview to download as a CSV. Results stay on screen until the next run, and the CSV always matches them. The release is sorted by its own values, so it does not show the [original row order](#row-order-a-leak-outside-the-values).
+- **Interactive dashboard (Streamlit)**: pick *Light*, *Balanced* or *Strict* protection, or fine-tune every setting. *Follow one person* shows what an attacker who knows the protected columns learns about someone before and after, including the best guess at their income. Below it are the cost, a chart and table comparing both methods, the columns left unprotected, and a preview to download as a CSV. Results stay on screen until the next run, and the CSV always matches them. The release is sorted by its own values, so it does not show the [original row order](#row-order-a-leak-outside-the-values).
 - **CLI pipeline**: the same analysis from the terminal, for benchmarking.
 
 ## Design principles
