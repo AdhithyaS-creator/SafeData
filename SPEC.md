@@ -1,94 +1,98 @@
 # SPEC
 
-Make the SafeData results page intuitive for someone who has never heard of
-k-anonymity, by showing what an attacker learns about one person before and
-after. UI only: no anonymisation, attack or metric result may change.
+Make the SafeData results page use the same attacker for every setting, so that
+presets can be compared fairly.
 
-## 1. Sidebar
+## Why
 
-- Heading "How much protection?" with three presets and one line on each:
-  - Light: 4 basic columns, deletion, k=5, no l-diversity, no t
-  - Balanced (default): all except income, Mondrian, k=5, L=2, t=0.5
-  - Strict: all except income, Mondrian, k=10, L=2, t=0.3
-- Put all the existing controls in a collapsed "Fine-tune" section. Choosing a
-  preset sets them. Changing one shows the preset as "Custom".
-- Keep Run Analysis as the primary button.
-- On first load, show the Balanced results straight away instead of
-  instructions.
+The headline and "Follow one person" assume the attacker knows only the
+protected columns. Light protects 4 columns, so it says "none" can be singled
+out. An attacker who knows all 12 non-income columns singles out about 54 in
+every 100 people in that same release.
 
-## 2. Results page, in this order
+## 1. The attacker
 
-a) One large sentence: "Of every 100 people, an attacker who knows these N facts
-   could single out X. In this release: Y." Under it, say that this counts only
-   the protected columns and does not mean the release is risk-free. Write
-   "fewer than 1" rather than rounding a small value to 0.
+- On the headline and in "Follow one person", the attacker always knows the same
+  12 facts: every column except income, whatever is protected.
+- A record matches a person if every published value could be theirs: the same
+  value, a range that contains it, or a list that includes it. For deletion,
+  compare with the person's generalised values.
+- Do not match by comparing published text between records. When income is a
+  protected column, different groups can overlap on the other 12 columns.
+- Missing counts as a value, as it does in the groups. The existing linkage
+  attacks skip people with missing values, so do not change their results.
+- Put the matching logic in safedata/attacks/linkage.py, not in the dashboard,
+  and reuse existing code where it fits.
 
-b) "Follow one person": two cards side by side.
-   - Original data: the person's values, one person icon per match, and the
-     result. If there is one match, the attacker has found them and their
-     income.
-   - This release: the published ranges, the icons for their group, the number
-     of matches, and the attacker's best guess at income with its likelihood.
-   - Show about six protected columns, choosing those that changed first, with
-     the rest in an expander. Shorten long lists, such as "Adm-clerical or 4
-     others".
-   - Show at most 40 icons, then "and N more".
-   - "Try another person" picks a random person. Changing settings keeps the
-     same person, so the effect of the settings is visible.
-   - Start with a person who is unique in the original data and whose group in
-     the Balanced release has 10 to 20 people.
+## 2. Headline
 
-c) "What it cost": people removed, detail lost, and the highest confidence that
-   anyone is a high earner.
+- "Of every 100 people, an attacker who knows 12 facts about them could single
+  out X. In this release: Y." Y is the number of people singled out correctly,
+  out of everyone before deletion.
+- Under it, say how many of the 12 facts this release protects and that the
+  others are published unchanged. Keep "does not mean the release is risk-free"
+  and the note about guessing incomes.
 
-d) Then the existing method comparison, columns not protected, preview, CSV and
-   details.
+## 3. Follow one person
 
-## 3. Which table to use
+- Both cards use the 12-fact attacker.
+- When fewer than 12 facts are protected, mark each fact shown as protected or
+  published unchanged. Include both kinds when choosing which facts to show.
+- If the release still has exactly one match, show it in orange as exposed, just
+  like the original card.
+- If the person was deleted, keep the current message.
+- When income is protected, still show what the matching records give away. The
+  attacker is not assumed to know income, and the release still publishes it, so
+  leaving it out would hide a leak.
+  - Use the published income values only, never the original ones.
+  - The attacker knows it for certain only if every matching record publishes the
+    same single income. Show that in orange, even if the person is hidden in a
+    group.
+  - A record that publishes both incomes does not say. Report it plainly, such as
+    "7 of 9 matching records say over $50K, and 2 could be either", with no
+    percentage.
+  - Add one line saying that l-diversity and t-closeness do not apply, so
+    matching records can still give the income away.
 
-- "Follow one person" must use build_release, whose index still says who each
-  record is. Do not use published_release or prepare_release there: they are
-  sorted and the index is reset, so the wrong person would be shown.
-- The preview and CSV must keep using published_release.
+## 4. Presets
 
-## 4. Honesty
+- Change the Light note to say it protects 4 facts and leaves the other 8 as
+  they are.
+- The settings behind the presets do not change.
 
-- If the person was deleted, say so plainly.
-- If everyone in the group has the same income, say the attacker knows it for
-  certain, even though they cannot tell which record is the person.
-- If the original data has several matches, do not say they were found.
-- If income is a protected column, leave out the income guess.
-- The person's results always come from the last run, like all other results,
-  and never from unsaved sidebar changes.
-- Never call a release "safe" or "anonymous", and do not use green ticks.
+## 5. Labels
 
-## 5. Look
-
-- Orange means exposed and blue means hidden in a group, across the whole page.
-  Give the comparison chart two other colours, so they do not clash.
-- Never rely on colour alone: the text must say the same thing.
-- Use Streamlit's own components and theming. No custom CSS or HTML.
-- Keep it readable at laptop width.
+- The method comparison still measures income risk on the protected columns
+  only. Keep those values and say so clearly next to the chart.
+- In Details, label "Unique people" as counted on the protected columns only.
 
 ## 6. Tests
 
-- Each preset gives exactly the settings above, and changing a control shows
-  "Custom".
-- The match counts equal the real group sizes in the data, for both methods.
-- The release card shows the same person as the original card: their exact
-  values fit the published ranges.
-- Every case in section 4, including a deleted person and a group with one
-  income value.
-- The same person is kept after a settings change.
-- Keep every behaviour the current tests cover, updated for the new default,
-  including the published order of the preview and CSV.
+- By hand: a small table with ranges, lists, missing values, an unprotected
+  column, and two overlapping groups that both match one person.
+- On Adult, people singled out correctly: original 77.1%, Light about 53.6%,
+  Balanced 0%, Strict 0%.
+- Person 14 has 1 match in the original and in Light, and 15 in Balanced.
+- For a sample of people, the single-person count agrees with a brute-force
+  check, for both methods and for every column protected.
+- The page shows the orange exposed state for person 14 on Light.
+- By hand, with income protected: all matching records publish one income, a mix
+  of the two, and at least one record that publishes both.
+- With every column protected by Mondrian at k=5, person 14 has 9 matches, all
+  over $50K, and the page says the income is certain.
+- Existing linkage results and all method comparison values are unchanged.
 
 ## 7. README
 
-- Update the dashboard description and retake docs/dashboard.png and
-  docs/risk_utility.png.
+- Update the dashboard description, and add one or two sentences on why every
+  setting is tested against the same attacker, using the Light result.
+- Add one sentence: protecting every column still gives away many incomes, because
+  income is then treated as an identifier rather than a secret. Take the figure
+  from a full run over everyone.
+- Retake docs/dashboard.png and docs/risk_utility.png if the page has changed.
 
 ## Constraints
 
-Plain English and UK spelling. No new dependencies. Leave CSV upload, entropy
-l-diversity and differential privacy out of this PR.
+Plain English and UK spelling. No new dependencies. Cache slow work so changing
+the person stays quick. Leave CSV upload, entropy l-diversity and differential
+privacy out of this PR.
