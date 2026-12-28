@@ -2,7 +2,7 @@
 
 [![tests](https://github.com/AdhithyaS-creator/SafeData/actions/workflows/tests.yml/badge.svg)](https://github.com/AdhithyaS-creator/SafeData/actions/workflows/tests.yml)
 
-Removing names and IDs from a dataset is not enough to make it anonymous. Attackers can re-identify people by combining **quasi-identifiers (QIDs)** such as age, sex, education and country, and matching them against outside data. SafeData measures that risk, applies **k-anonymity** and **l-diversity** to reduce it, and reports how much analytical utility the anonymised data keeps. It was built with regulations like the GDPR and India's **Digital Personal Data Protection (DPDP) Act, 2023** in mind.
+Removing names and IDs from a dataset is not enough to make it anonymous. Attackers can re-identify people by combining **quasi-identifiers (QIDs)** such as age, sex, education and country, and matching them against outside data. SafeData measures that risk, applies **k-anonymity**, **l-diversity** and **t-closeness** to reduce it, and reports how much analytical utility the anonymised data keeps. It was built with regulations like the GDPR and India's **Digital Personal Data Protection (DPDP) Act, 2023** in mind.
 
 ![SafeData dashboard](docs/dashboard.png)
 
@@ -23,19 +23,20 @@ The adversary knows the QID values of a target (for example from a voter roll or
 - **QID risk analysis**: sorts candidate columns into *strong*, *weak* and *avoid* QIDs, and ranks them by uniqueness (re-identification risk).
 - **Re-identification risk metrics**: equivalence classes, uniqueness ratio, and min/avg/max class size.
 - **k-anonymity**: generalisation (age binning, country grouping) followed by optional suppression of equivalence classes smaller than *k*.
-- **Mondrian k-anonymity**: adaptive ranges instead of deletion, with optional l-diversity built into the splits.
+- **Mondrian k-anonymity**: adaptive ranges instead of deletion, with optional l-diversity and t-closeness built into the splits.
 - **Distinct l-diversity**: removes QID groups that contain fewer than *L* distinct values of the sensitive attribute, which defends against homogeneity (attribute-disclosure) attacks.
+- **t-closeness** (Mondrian only): keeps each group's mix of sensitive values within a distance *t* of everyone's, which limits how confidently a value can be inferred.
 - **Utility measurement**: income-model accuracy, information loss, suppression rate, total-variation distance for categorical columns, and relative mean/std error for numeric columns.
 - **QID modes**: *policy* (four basic columns), *full* (worst-case stress test using every candidate attribute), *custom*, and in the dashboard *all except income* (the strongest setting with Mondrian and l-diversity).
-- **Attack simulation**: linkage, homogeneity and background-knowledge attacks run against the released data.
-- **Interactive dashboard (Streamlit)**: choose QIDs and method, adjust *k*, toggle l-diversity, compare the two methods side by side, and download the anonymised CSV.
+- **Attack simulation**: linkage, homogeneity and background-knowledge attacks run against the released data, plus how confidently an attacker can infer income.
+- **Interactive dashboard (Streamlit)**: choose QIDs and method, adjust *k*, toggle l-diversity and t-closeness, compare the two methods side by side, and download the anonymised CSV.
 - **CLI pipeline**: the same analysis from the terminal, for benchmarking.
 
 ## Design principles
 
 1. **Transform before deleting.** Generalisation runs first, and suppression only removes the records that generalisation could not protect.
 2. **Suppress selectively.** (Mondrian avoids suppression altogether.) Only equivalence classes that break the constraint are removed. There is no blanket deletion.
-3. **Layer the protection.** k-anonymity addresses *identity* disclosure, and l-diversity addresses *attribute* disclosure.
+3. **Layer the protection.** k-anonymity addresses *identity* disclosure, and l-diversity and t-closeness address *attribute* disclosure.
 4. **Let the data drive QID choice.** QIDs are suggested from statistics (cardinality, missingness), but the final choice stays a policy decision made by the user.
 
 ## Results (UCI Adult dataset, 48,842 records)
@@ -103,7 +104,7 @@ Published people correctly re-identified (mean of 10 random splits, standard dev
 
 Each extra level of L withstands one more fact.
 
-**What distinct l-diversity misses.** It counts values, not how common they are. Even with L = 2, an attacker can state the true income of 30.7% of people with at least 90% confidence (35.6% without it). Entropy l-diversity and t-closeness target this gap.
+**What distinct l-diversity misses.** It counts values, not how common they are. Even with L = 2, an attacker can state the true income of 30.7% of people with at least 90% confidence (35.6% without it). Entropy l-diversity and t-closeness target this gap; [t-closeness](#t-closeness-limiting-how-confident-an-attacker-can-be) is built into Mondrian.
 
 ### Limits of the attacks
 
@@ -172,15 +173,41 @@ Both methods at *k* = 5 with L = 2, so that no group shares a single income. Sam
 
 The 12 columns are everything except income. On raw data, an attacker who knows them re-identifies 74.0% of people.
 
-- **Mondrian makes it practical to protect every column.** With all 12 protected, nobody is singled out, nobody's income is certain and nobody is deleted. The price is 2.8 points of accuracy (87.3% to 84.5%, where guessing gives 75.9%).
+- **Mondrian can protect every column without deleting anyone, but L = 2 still leaves a lot to infer.** With all 12 protected, nobody is singled out and nobody's income is fully certain. Even so, 56.3% of incomes can be stated with at least 90% confidence, and 41.5% of >50K earners can be identified as such with at least 75% confidence. [t-closeness](#t-closeness-limiting-how-confident-an-attacker-can-be) limits this. The price of protecting all 12 is 2.8 points of accuracy (87.3% to 84.5%, where guessing gives 75.9%).
 - **It is worse when too few columns are protected.** It keeps more detail and deletes nobody, so an attacker who knows more than the protected columns re-identifies more people. With 4 columns, 52.4% are re-identified against 28.0%.
 - **It needs l-diversity.** Its groups are small and similar, so without L = 2 many share one income: 48.5% of people are exposed at 8 columns, against 14.1% with deletion. Mondrian builds the L = 2 rule into its splits, so this still costs no records.
 - **Rare groups still pay more,** but far less. At 8 columns without l-diversity, people born outside the US lose 4.1% of their information, against 2.1% for US-born people.
 
 The linkage attack understands ranges: a 22-year-old matches `21-23`. Its result is checked against a brute-force match in the tests. "Nobody singled out" means every match is ambiguous, not that the attacker learns nothing: with 12 facts they can still narrow a person down to a small group. Held-out people are placed in Mondrian's groups before scoring, as an analyst using the release would have to do.
 
+## t-closeness: limiting how confident an attacker can be
+
+L = 2 only asks for two different incomes in a group. A group of 99 high earners and one low earner passes. t-closeness compares each group's mix of incomes with everyone's, and Mondrian refuses any split that would leave either half more than *t* away. The distance is total variation: 0 is the same mix, 1 is nothing in common.
+
+![Attacker confidence and model accuracy against t](docs/t_closeness.png)
+
+Mondrian with 12 columns protected at *k* = 5; means of 10 splits. Nobody is deleted or singled out in any row:
+
+| L | t | Income fully certain | Income known at ≥90% | >50K earners identified at ≥75% | Highest confidence of >50K | Information lost | Accuracy | ROC AUC |
+|---|---|---|---|---|---|---|---|---|
+| 2 | none | 0% | 56.3% | 41.5% | 99.4% | 14.0% | 84.5% | 0.8895 |
+| 2 | 0.5 | 0% | 50.6% | 0% | 73.9% | 17.1% | 83.6% | 0.8777 |
+| 2 | 0.4 | 0% | 49.6% | 0% | 63.9% | 21.3% | 81.8% | 0.8630 |
+| 2 | 0.3 | 0% | 47.8% | 0% | 53.9% | 27.1% | 78.4% | 0.8386 |
+| 2 | 0.2 | 0% | 44.6% | 0% | 43.9% | 43.6% | 75.9% | 0.7693 |
+| 2 | 0.13 | 0% | 0% | 0% | 36.9% | 61.9% | 75.9% | 0.6772 |
+| 1 | 0.5 | 47.4% | 48.0% | 0% | 73.9% | 8.7% | 83.6% | 0.8834 |
+
+- **A loose *t* is cheap and a strict one destroys the income model.** *t* = 0.5 costs 0.9 points of accuracy. At *t* = 0.2 the model is no more accurate than always guessing ≤50K.
+- **That is because income is both the secret and the model's target.** The model learns from groups whose incomes differ from the average, and those are the groups *t* forbids. A model of some other column need not suffer in the same way.
+- **The zeros are arithmetic, not proof of safety.** *t* caps confidence in any value at its overall share plus *t*. About 24% of people earn >50K, so *t* = 0.5 caps that at about 74% and "identified at ≥75%" has to be 0%. In the same way about 76% earn ≤50K, so *t* = 0.13 caps that at about 89% and "known at ≥90%" has to be 0%. An attacker can still be 73.9% sure of some high earners at *t* = 0.5.
+- **L = 2 is still needed at a loose *t*.** A group where everyone earns ≤50K is only about 0.24 away from the overall mix, so *t* = 0.5 allows it. Without L = 2, 47.4% of incomes are fully certain.
+- **Most people known at ≥90% earn ≤50K,** which guessing gets right 76% of the time anyway. With *t* at 0.5 or below they all do, because no group can be 90% high earners.
+
+These figures assume the attacker knows only the protected columns. The same measures for every release are in [`results/utility.csv`](results/utility.csv).
+
 ```bash
-python -m scripts.run_utility    # about 12 minutes on 2 cores
+python -m scripts.run_utility    # about 17 minutes on a 24-thread laptop
 ```
 
 ## Project structure
@@ -193,7 +220,7 @@ SafeData/
 ├── scripts/run_utility.py    # Income model and information loss against privacy
 ├── safedata/attacks/
 │   ├── linkage.py            # Re-identification against an outside register
-│   └── inference.py          # Homogeneity and background-knowledge attacks
+│   └── inference.py          # Homogeneity, background-knowledge and confidence attacks
 ├── safedata/core/
 │   ├── profiler.py           # Dataset profiling + QID suggestions
 │   ├── qid_selector.py       # Strong / weak / avoid QID classification
@@ -201,7 +228,7 @@ SafeData/
 │   ├── risk.py               # Equivalence-class re-identification risk
 │   ├── kanon.py              # k-anonymity (generalisation + suppression)
 │   ├── ldiversity.py         # Distinct l-diversity
-│   ├── mondrian.py           # Mondrian k-anonymity, with optional l-diversity
+│   ├── mondrian.py           # Mondrian k-anonymity, with optional l-diversity and t-closeness
 │   ├── income_model.py       # Trains on a release, tests on held-out people
 │   └── utility.py            # Utility metrics, including information loss
 ├── tests/                    # pytest suite, run by GitHub Actions
@@ -245,7 +272,7 @@ The dataset is already in `data/adult.csv`. To download it again, run `python to
 The full SafeData design also includes components that are **not yet implemented** in this repository:
 
 - **Generalisation lattice builder**: configurable hierarchies for any dataset (e.g. 32 → 30–35 → 30–40), with a search for the transformation that meets *k*/*L*/*t* at minimum information loss. The fixed bins and Mondrian's category order are specific to the Adult dataset.
-- **t-closeness** and entropy l-diversity, for skewed sensitive attributes.
+- **Entropy l-diversity**, for skewed sensitive attributes.
 - **Differential privacy engine** (Laplace/Gaussian mechanisms) with a **privacy-budget accountant** that tracks ε and δ across queries.
 - **Federated analysis sandbox** with a query validator (whitelisted COUNT/SUM/AVG/GROUP BY), so researchers get only DP-protected aggregates and raw data never leaves the custodian.
 
