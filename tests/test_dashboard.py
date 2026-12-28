@@ -20,12 +20,17 @@ from app.dashboard import (
     NOT_INCOME,
     STRICT,
     build_release,
+    comparable_people,
+    facts_to_show,
     find_matches,
-    income_guess,
+    income_result,
     measure_release,
+    original_singled_out,
     pct,
     per_hundred,
+    ranged_facts,
     readable,
+    release_singled_out,
 )
 from safedata.core.mondrian import SEPARATOR
 from safedata.core.publish import prepare_release
@@ -120,7 +125,7 @@ def test_first_load_shows_the_balanced_results(adult):
     assert preset(app) == BALANCED
     twelve = tuple(c for c in adult.columns if c != "income")
     assert last_run(app) == (MONDRIAN, twelve, 5, True, 0.5)
-    assert "these 12 facts could single out :orange[77]" in app.header[0].value
+    assert "knows 12 facts about them could single out :orange[77]" in app.header[0].value
     assert "In this release: :blue[none]" in app.header[0].value
     assert "does not mean the release is risk-free" in page_text(app)
     assert [m.value for m in app.metric] == ["0.0%", "15.8%", "73.9%"]
@@ -188,10 +193,8 @@ def test_income_figures_are_hidden_when_income_is_protected(method):
     assert len(app.warning) == 1
     assert "l-diversity on income does not apply" in app.warning[0].value
     assert not any("income" in m.label for m in app.metric)
-    # The person's cards make no guess either.
-    cards = card(app, "original") + card(app, "release")
-    assert "guess" not in cards and "their income" not in cards
-    assert "guess" not in " ".join(c.value for c in app.caption)
+    # The attacker does not know income, so the page still says what gives it away.
+    assert any("do not apply, and matching records can still" in c.value for c in app.caption)
     shown = " ".join(comparison(app).index)
     assert "Income" not in shown and "High earners" not in shown
 
@@ -264,11 +267,6 @@ def test_income_as_protected_column_switches_t_closeness_off():
 
 
 # ---------- Follow one person ----------
-def group_sizes(table: pd.DataFrame, columns: tuple) -> pd.Series:
-    groups = table.groupby(list(columns), observed=True, dropna=False)
-    return groups[columns[0]].transform("size")
-
-
 def fits(exact, published) -> bool:
     """Whether an exact value is one the published value could stand for."""
     if pd.isna(exact):
@@ -281,30 +279,89 @@ def fits(exact, published) -> bool:
     return int(low) <= exact <= int(high or low)
 
 
+def matches_in(settings: tuple, person: int):
+    """What the 12-fact attacker finds in a release."""
+    method, columns, k = settings[:3]
+    return find_matches(
+        build_release(*settings), comparable_people(method, columns, k), person,
+        ranged_facts(method, columns),
+    )
+
+
 def test_first_person_is_unique_and_then_in_a_group_of_10_to_20(adult):
-    columns = tuple(c for c in adult.columns if c != "income")
-    assert find_matches(adult, columns, FIRST_PERSON).count == 1
-    release = build_release(MONDRIAN, columns, 5, True, 0.5)
-    assert 10 <= find_matches(release, columns, FIRST_PERSON).count <= 20
+    twelve = tuple(c for c in adult.columns if c != "income")
+    assert find_matches(adult, adult, FIRST_PERSON, []).count == 1
+    light = matches_in((DELETION, tuple(BASIC_COLUMNS), 5, False, None), FIRST_PERSON)
+    assert light.count == 1
+    balanced = matches_in((MONDRIAN, twelve, 5, True, 0.5), FIRST_PERSON)
+    assert balanced.count == 15
 
 
-@pytest.mark.parametrize(
-    "method, every, t", [(DELETION, False, None), (MONDRIAN, False, 0.5), (MONDRIAN, True, 0.5)]
-)
-def test_matches_are_the_real_group_and_the_same_person(adult, method, every, t):
-    columns = tuple(c for c in adult.columns if c != "income") if every else tuple(BASIC_COLUMNS)
-    release = build_release(method, columns, 5, True, t)
-    before, after = group_sizes(adult, columns), group_sizes(release, columns)
+def test_every_setting_faces_the_same_attacker(adult):
+    twelve = tuple(c for c in adult.columns if c != "income")
+    assert original_singled_out() == pytest.approx(0.7712, abs=5e-5)
+    light = release_singled_out(DELETION, tuple(BASIC_COLUMNS), 5, False, None)
+    assert light == pytest.approx(0.5355, abs=5e-5)
+    assert release_singled_out(MONDRIAN, twelve, 5, True, 0.5) == 0
+    assert release_singled_out(MONDRIAN, twelve, 10, True, 0.3) == 0
+
+
+@pytest.mark.parametrize("method, t", [(DELETION, None), (MONDRIAN, 0.5)])
+def test_the_release_card_is_about_the_same_person(method, t):
+    settings = (method, tuple(BASIC_COLUMNS), 5, True, t)
+    release = build_release(*settings)
     people = release.sample(25, random_state=0).index.tolist()
     people += release.index[release["native-country"].isna()][:5].tolist()
+    original = pd.read_csv(Path(APP).parents[1] / "data" / "adult.csv")
     for person in people:
-        original = find_matches(adult, columns, person)
-        published = find_matches(release, columns, person)
-        assert original.count == before[person]
-        assert published.count == after[person] >= 5
-        assert sum(published.incomes.values()) == pytest.approx(1)
-        for col in columns:
-            assert fits(adult.at[person, col], published.values[col]), (person, col)
+        found = matches_in(settings, person)
+        assert found.count >= 1 and sum(found.incomes.values()) == found.count
+        for col, published in found.values.items():
+            assert fits(original.at[person, col], published), (person, col)
+
+
+def test_light_leaves_the_first_person_exposed():
+    app = run(DELETION, ldiv=False)
+    assert preset(app) == LIGHT
+    assert "In this release: :orange[54]." in app.header[0].value
+    assert "protects 4 of the 12 facts. The other 8 are published unchanged." in page_text(app)
+    release = card(app, "release")
+    assert "### :orange[" in release and release.count(":material/person:") == 1
+    assert "**1 match.** The attacker has found them, and their income" in release
+    # Both kinds of fact are shown, and each one is marked.
+    assert release.count("(protected)") == release.count("(published unchanged)") == 3
+    assert "(protected)" not in card(app, "original")
+    full = next(t.value for t in app.table if "This release" in t.value.columns)
+    assert full["Status"].value_counts().to_dict() == {"Published unchanged": 8, "Protected": 4}
+
+
+def test_facts_widened_without_being_protected_are_not_called_unchanged():
+    # Deletion groups ages and countries whatever the protected columns are.
+    app = run(DELETION, CUSTOM, ldiv=False)
+    app.multiselect(key="custom_columns").set_value(["race", "workclass"]).run()
+    app.button(key="run").click().run()
+    assert "Age: **40-49** (not protected)" in card(app, "release")
+    assert "protects 2 of the 12 facts. The other 10 are not protected." in page_text(app)
+
+
+def test_protecting_every_column_still_gives_the_income_away(adult):
+    settings = (MONDRIAN, tuple(adult.columns), 5, False, None)
+    found = matches_in(settings, FIRST_PERSON)
+    assert found.count == 9 and found.incomes == {">50K": 9}
+    text = card(run(MONDRIAN, EVERY, ldiv=False), "release")
+    assert "### :blue[" in text and "**9 matches.**" in text
+    assert "All 9 matching records say :orange[**over $50K**]" in text
+    assert "knows it for certain" in text and "likely" not in text
+
+
+def test_facts_to_show():
+    facts = list("abcdefgh")
+    # Three of each kind, changed ones first, in the order of the data.
+    assert facts_to_show(facts, list("abcd"), ["d"]) == list("abdefg")
+    # Too few of one kind: the other fills the space.
+    assert facts_to_show(facts, ["h"], []) == list("abcdeh")
+    assert facts_to_show(facts, list("abcdefg"), []) == list("abcdeh")
+    assert facts_to_show(facts, facts, ["h"]) == list("abcdeh")
 
 
 def test_cards_for_the_first_person():
@@ -325,12 +382,22 @@ def test_cards_for_the_first_person():
     assert "Machine-op-inspct" in full.loc["Occupation", "This release"]
 
 
-def test_several_matches_in_the_original_are_not_called_found():
-    app = run(DELETION, ldiv=False)
-    original = card(app, "original")
-    assert "**145 matches.** The attacker cannot tell which one is them." in original
-    assert "found" not in original and ":orange[" not in original
-    assert original.count(":material/person:") == 40 and "and 105 more" in original
+def test_several_matches_in_the_original_are_not_called_found(adult):
+    twelve = [c for c in adult.columns if c != "income"]
+    sizes = adult.groupby(twelve, dropna=False)["age"].transform("size")
+    person = sizes.idxmax()
+    original = card(follow(start(), person), "original")
+    assert f"**{sizes.max()} matches.** The attacker cannot tell which one is them." in original
+    assert "has found them" not in original and "### :blue[" in original
+
+
+def test_many_matches_are_cut_to_40_icons(adult):
+    twelve = tuple(c for c in adult.columns if c != "income")
+    release = build_release(MONDRIAN, twelve, 5, True, 0.5)
+    person = release.groupby(list(twelve))["age"].transform("size").idxmax()
+    text = card(follow(start(), person), "release")
+    more = matches_in((MONDRIAN, twelve, 5, True, 0.5), person).count - 40
+    assert text.count(":material/person:") == 40 and f"and {more:,} more" in text
 
 
 def test_a_deleted_person_is_said_to_be_deleted(adult):
@@ -342,14 +409,14 @@ def test_a_deleted_person_is_said_to_be_deleted(adult):
     assert "match" not in text and "guess" not in text and ":material/person:" not in text
 
 
-def test_a_group_with_one_income_is_known_for_certain():
-    columns = tuple(BASIC_COLUMNS)
-    release = build_release(DELETION, columns, 5, False, None)
-    groups = release.groupby(list(columns), observed=True, dropna=False)["income"]
-    person = release.index[groups.transform("nunique") == 1][0]
-    text = card(follow(run(DELETION, ldiv=False), person), "release")
-    assert "cannot tell which one is them" in text
-    assert "the attacker knows it for certain" in text and "likely" not in text
+def test_a_group_with_one_income_is_known_for_certain(adult):
+    twelve = tuple(c for c in adult.columns if c != "income")
+    release = build_release(MONDRIAN, twelve, 5, False, None)
+    one_income = release.groupby(list(twelve))["income"].transform("nunique") == 1
+    person = release.index[one_income][0]
+    text = card(follow(run(MONDRIAN, NOT_INCOME, ldiv=False), person), "release")
+    assert "cannot tell which one is them" in text and "### :blue[" in text
+    assert "knows it for certain" in text and "likely" not in text
 
 
 def test_the_same_person_is_kept_when_settings_change(monkeypatch):
@@ -371,11 +438,22 @@ def test_the_same_person_is_kept_when_settings_change(monkeypatch):
     assert f"Age: **{age}**" in card(app, "original")
 
 
-def test_income_guess_by_hand():
-    assert "over $50K**, 73% likely" in income_guess({">50K": 11 / 15, "<=50K": 4 / 15})
-    assert "$50K or less**, more than 99% likely" in income_guess({"<=50K": 0.996, ">50K": 0.004})
-    assert "coin toss" in income_guess({">50K": 0.5, "<=50K": 0.5})
-    assert "for certain: :orange[**$50K or less**]" in income_guess({"<=50K": 1.0})
+def test_income_result_by_hand():
+    high, low, both = ">50K", "<=50K", "<=50K | >50K"
+    assert income_result({high: 9}) == (
+        "All 9 matching records say :orange[**over $50K**], so the attacker knows it for certain."
+    )
+    assert "over $50K**, 73% likely" in income_result({high: 11, low: 4})
+    assert "$50K or less**, more than 99% likely" in income_result({low: 996, high: 4})
+    assert "coin toss" in income_result({high: 5, low: 5})
+    # A record that publishes both incomes does not say, so nothing is certain.
+    assert income_result({high: 7, both: 2}) == (
+        "7 of 9 matching records say **over $50K**, and 2 could be either."
+    )
+    assert income_result({high: 4, low: 3, both: 2}) == (
+        "4 of 9 matching records say **over $50K**, 3 say $50K or less, and 2 could be either."
+    )
+    assert "None of these records says" in income_result({both: 5})
 
 
 @pytest.mark.parametrize(
@@ -486,6 +564,14 @@ def test_percentages(value, text):
 )
 def test_people_in_every_hundred(share, text):
     assert per_hundred(share) == text
+
+
+def test_figures_for_the_protected_columns_only_say_so():
+    app = run(DELETION, ldiv=False)
+    text = page_text(app)
+    assert "assume an attacker who knows **only the protected columns**" in text
+    assert "Unique people (protected columns only)" in text
+    assert "income figure assumes an attacker who knows only the protected columns" in text
 
 
 def test_chart_and_table_agree():
