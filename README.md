@@ -31,7 +31,7 @@ The adversary knows the QID values of a target (for example from a voter roll or
 - **Utility measurement**: income-model accuracy, information loss, suppression rate, total-variation distance for categorical columns, and relative mean/std error for numeric columns.
 - **Choice of columns to protect**: in the dashboard, under Fine-tune, *Basic (4 columns)*, *All except income* (the strongest setting with Mondrian and l-diversity), *Every column (stress test)* and *Custom*. The command line calls these policy, full and custom, and does not offer *All except income*.
 - **Attack simulation**: linkage, row-order, homogeneity and background-knowledge attacks run against the released data, plus how confidently an attacker can infer income.
-- **Interactive dashboard (Streamlit)**: pick *Light*, *Balanced* or *Strict* protection, or fine-tune every setting. *Follow one person* shows what an attacker who knows the protected columns learns about someone before and after, including the best guess at their income. Below it are the cost, a chart and table comparing both methods, the columns left unprotected, and a preview to download as a CSV. Results stay on screen until the next run, and the CSV always matches them. The release is sorted by its own values, so it does not show the [original row order](#row-order-a-leak-outside-the-values).
+- **Interactive dashboard (Streamlit)**: pick *Light*, *Balanced* or *Strict* protection, or fine-tune every setting. *Follow one person* shows what an attacker who knows 12 facts about someone learns before and after, including what the release gives away about their income. The attacker knows the same 12 facts whatever the setting, because a release that protects fewer columns would otherwise look better only by facing a weaker attacker: *Light* protects 4 columns and nobody is unique on those, yet this attacker still singles out 54 in every 100 people. Below it are the cost, a chart and table comparing both methods, the columns left unprotected, and a preview to download as a CSV. Results stay on screen until the next run, and the CSV always matches them. The release is sorted by its own values, so it does not show the [original row order](#row-order-a-leak-outside-the-values).
 - **CLI pipeline**: the same analysis from the terminal, for benchmarking.
 
 ## Design principles
@@ -62,7 +62,7 @@ Missing values count as a value of their own, so a record with an unknown countr
 
 ### Full-QID stress test (all 13 attributes)
 
-With every attribute treated as a QID, **79.8% of records are unique** on the raw data. To reach *k* = 5, 78% of records have to be suppressed and the TV distance for education rises to 0.18. This shows why choosing QIDs is a policy decision: treating every column as identifying destroys the data's usefulness. (In this mode `income` is itself one of the QIDs, so l-diversity on income does not apply.)
+With every attribute treated as a QID, **79.8% of records are unique** on the raw data. To reach *k* = 5, 78% of records have to be suppressed and the TV distance for education rises to 0.18. This shows why choosing QIDs is a policy decision: treating every column as identifying destroys the data's usefulness. (In this mode `income` is itself one of the QIDs, so l-diversity on income does not apply.) Protecting every column still gives many incomes away, because income is then treated as an identifier rather than a secret: with Mondrian at *k* = 5, an attacker who knows the other 12 columns learns 68% of incomes for certain.
 
 ![Both methods compared in the dashboard](docs/risk_utility.png)
 
@@ -238,7 +238,7 @@ SafeData/
 ├── scripts/run_attacks.py    # Attacks the release, writes results/ and the chart
 ├── scripts/run_utility.py    # Income model and information loss against privacy
 ├── safedata/attacks/
-│   ├── linkage.py            # Re-identification against an outside register, or by row order
+│   ├── linkage.py            # Re-identification by known facts, or by row order
 │   └── inference.py          # Homogeneity, background-knowledge and confidence attacks
 ├── safedata/core/
 │   ├── profiler.py           # Dataset profiling + QID suggestions

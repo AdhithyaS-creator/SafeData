@@ -23,6 +23,7 @@ if str(ROOT) not in sys.path:
     sys.path.append(str(ROOT))
 
 from safedata.attacks.inference import exposed_share, highest_confidence, identified_share
+from safedata.attacks.linkage import matching_records, singled_out_share
 from safedata.core.kanon import enforce_k_anonymity, generalise
 from safedata.core.ldiversity import enforce_l_diversity
 from safedata.core.mondrian import MISSING, SEPARATOR, Mondrian
@@ -82,7 +83,7 @@ PRESETS = {
     },
 }
 PRESET_NOTES = {
-    LIGHT: "Hides 4 basic facts by removing people who stand out.",
+    LIGHT: "Protects 4 facts and leaves the other 8 as they are.",
     BALANCED: "Hides all 12 facts and limits guessing about income.",
     STRICT: "Hides all 12 facts in larger groups and limits guessing further.",
     CUSTOM: "Your own settings, chosen under Fine-tune.",
@@ -133,6 +134,11 @@ def load_data() -> pd.DataFrame:
     return pd.read_csv(ROOT / "data" / "adult.csv")
 
 
+def known_facts() -> List[str]:
+    """What the attacker knows about a person, whatever the release protects."""
+    return [c for c in load_data().columns if c != SENSITIVE]
+
+
 @st.cache_data
 def dataset_profile() -> dict:
     return DataProfiler(load_data()).summary_dict()
@@ -153,6 +159,40 @@ def build_release(
     return release
 
 
+@st.cache_data(max_entries=20)
+def comparable_people(method: str, columns: Tuple[str, ...], k: int) -> pd.DataFrame:
+    """Everyone, at the level of detail an attacker would compare with the release."""
+    df = load_data()
+    if method == MONDRIAN:
+        return df  # exact values are compared with the published ranges
+    # enforce_k_anonymity leaves data alone if it is already k-anonymous.
+    already = RiskAssessor(df, list(columns)).equivalence_class_sizes().min() >= k
+    return df if already else generalise(df)
+
+
+def ranged_facts(method: str, columns: Tuple[str, ...]) -> List[str]:
+    """The known facts that the release publishes as ranges or lists."""
+    return [c for c in known_facts() if method == MONDRIAN and c in columns]
+
+
+@st.cache_data
+def original_singled_out() -> float:
+    return singled_out_share(load_data(), load_data(), known_facts(), [])
+
+
+@st.cache_data(show_spinner="Attacking the release...", max_entries=20)
+def release_singled_out(
+    method: str, columns: Tuple[str, ...], k: int, l_diversity: bool, t: Optional[float]
+) -> float:
+    """The share of everyone that the 12-fact attacker singles out correctly."""
+    return singled_out_share(
+        build_release(method, columns, k, l_diversity, t),
+        comparable_people(method, columns, k),
+        known_facts(),
+        ranged_facts(method, columns),
+    )
+
+
 @st.cache_data(show_spinner="Measuring the release...", max_entries=20)
 def measure_release(
     method: str, columns: Tuple[str, ...], k: int, l_diversity: bool, t: Optional[float]
@@ -160,11 +200,7 @@ def measure_release(
     """Group sizes, and the shares in MEASURES. Deleted people count as safe."""
     df, qids = load_data(), list(columns)
     release = build_release(method, columns, k, l_diversity, t)
-    general = release
-    if method == DELETION:
-        # enforce_k_anonymity leaves data alone if it is already k-anonymous.
-        already = RiskAssessor(df, qids).equivalence_class_sizes().min() >= k
-        general = df if already else generalise(df)
+    general = release if method == MONDRIAN else comparable_people(method, columns, k)
 
     shares = {
         "deleted": suppression_rate(df, release),
@@ -330,27 +366,26 @@ def show_controls(all_columns: List[str]) -> None:
 # ------------------------------------------
 class Matches(NamedTuple):
     values: Dict[str, object]  # what the table says about the person
-    count: int  # records that look the same, including theirs
-    incomes: Dict[str, float]  # share of those records with each income
+    count: int  # records that could be theirs
+    incomes: Dict[str, int]  # how many of those records publish each income
 
 
-def find_matches(table: pd.DataFrame, columns: Tuple[str, ...], person: int) -> Optional[Matches]:
+def find_matches(
+    table: pd.DataFrame, people: pd.DataFrame, person: int, ranged: List[str]
+) -> Optional[Matches]:
     """
-    Everyone who looks the same as this person on the protected columns.
+    The records that could be this person, to an attacker who knows the 12 facts.
 
-    The table's index must still say who each record is, so this needs the
-    output of build_release, never the published table. Returns None if the
-    person was deleted.
+    people holds everyone at the detail an attacker compares with. The table's
+    index must still say who each record is, so this needs the output of
+    build_release, never the published table. Returns None if they were deleted.
     """
     if person not in table.index:
         return None
-    values = {c: table.at[person, c] for c in columns}
-    same = pd.Series(True, index=table.index)
-    for col, value in values.items():
-        # A missing value matches other missing values, as it does in the groups.
-        same &= table[col].isna() if pd.isna(value) else table[col] == value
-    incomes = table.loc[same, SENSITIVE].value_counts(normalize=True).to_dict()
-    return Matches(values, int(same.sum()), incomes)
+    facts = known_facts()
+    matches = matching_records(table, people.loc[person], facts, ranged)
+    values = {c: table.at[person, c] for c in facts}
+    return Matches(values, len(matches), matches[SENSITIVE].value_counts().to_dict())
 
 
 def readable(value: object, full: bool = False) -> str:
@@ -367,38 +402,54 @@ def income_name(value: str) -> str:
     return INCOME_NAMES.get(value, value)
 
 
-def income_guess(incomes: Dict[str, float]) -> str:
-    """What the matching records give away about the person's income."""
-    best = max(incomes, key=incomes.get)
-    share = incomes[best]
-    name = income_name(best)
-    if len(incomes) == 1:
+def income_result(incomes: Dict[str, int]) -> str:
+    """What the matching records give away about income, from published values only."""
+    total = sum(incomes.values())
+    # A record that lists several incomes does not say which one is right.
+    says = {v: n for v, n in incomes.items() if SEPARATOR not in v}
+    unsure = total - sum(says.values())
+    if not says:
+        return "None of these records says which income is right."
+    ranked = sorted(says, key=says.get, reverse=True)
+    best = income_name(ranked[0])
+    if unsure:
+        rest = [f"{says[v]:,} say {income_name(v)}" for v in ranked[1:]]
+        rest.append(f"{unsure:,} could be either")
+        end = f", {rest[0]}, and {rest[1]}" if len(rest) == 2 else f", and {rest[0]}"
+        return f"{says[ranked[0]]:,} of {total:,} matching records say **{best}**{end}."
+    if len(says) == 1:
         return (
-            "They all have the same income, so the attacker knows it for certain: "
-            f":orange[**{name}**]."
+            f"All {total:,} matching records say :orange[**{best}**], "
+            "so the attacker knows it for certain."
         )
-    if list(incomes.values()).count(share) > 1:
+    if says[ranked[0]] == says[ranked[1]]:
         return "Their incomes are evenly split, so a guess is no better than a coin toss."
+    share = says[ranked[0]] / total
     likely = "more than 99" if share > 0.99 else f"{share * 100:.0f}"
-    return f"Best guess at income: **{name}**, {likely}% likely."
+    return f"Best guess at income: **{best}**, {likely}% likely."
 
 
-def show_matches(found: Matches, facts: List[str], guess_income: bool) -> None:
-    st.markdown(
-        "  \n".join(f"{fact_name(c)}: **{readable(found.values[c])}**" for c in facts)
-    )
+def show_matches(found: Matches, facts: List[str], notes: Dict[str, str]) -> None:
+    """notes holds what to say after a fact, if anything."""
+    lines = [f"{fact_name(c)}: **{readable(found.values[c])}**{notes.get(c, '')}" for c in facts]
+    st.markdown("  \n".join(lines))
     exposed = found.count == 1
     icons = " ".join([":material/person:"] * min(found.count, MAX_ICONS))
     st.markdown(f"### :{'orange' if exposed else 'blue'}[{icons}]", anchors=False)
     if found.count > MAX_ICONS:
         st.caption(f"and {found.count - MAX_ICONS:,} more")
-    if exposed:
-        income = income_name(next(iter(found.incomes)))
-        end = f", and their income: :orange[**{income}**]." if guess_income else "."
-        st.markdown(f"**1 match.** The attacker has found them{end}")
+    if not exposed:
+        st.markdown(
+            f"**{found.count:,} matches.** The attacker cannot tell which one is them. "
+            + income_result(found.incomes)
+        )
         return
-    text = f"**{found.count:,} matches.** The attacker cannot tell which one is them."
-    st.markdown(f"{text} {income_guess(found.incomes)}" if guess_income else text)
+    income = next(iter(found.incomes))
+    if SEPARATOR in income:
+        end = ". Their record does not say which income is right."
+    else:
+        end = f", and their income: :orange[**{income_name(income)}**]."
+    st.markdown(f"**1 match.** The attacker has found them{end}")
 
 
 def fact_name(column: str) -> str:
@@ -409,28 +460,54 @@ def another_person() -> None:
     st.session_state["person"] = random.choice(load_data().index.tolist())
 
 
-def show_person(settings: Settings) -> None:
-    """What an attacker who knows the protected columns learns about one person."""
-    st.subheader("Follow one person", anchor=False)
-    person = st.session_state.setdefault("person", FIRST_PERSON)
-    columns = settings.columns
-    before = find_matches(load_data(), columns, person)
-    # In source order, where the index still says who each record is.
-    after = find_matches(build_release(*settings), columns, person)
+def facts_to_show(facts: List[str], protected: List[str], changed: List[str]) -> List[str]:
+    """
+    A few facts, in the order of the data. Changed facts are chosen first, and
+    when some facts are not protected, both kinds are shown.
+    """
+    ranked = sorted(facts, key=lambda c: c not in changed)
+    kept = [c for c in ranked if c in protected]
+    others = [c for c in ranked if c not in protected]
+    n_others = max(min(len(others), FACTS_SHOWN // 2), FACTS_SHOWN - len(kept))
+    chosen = kept[: FACTS_SHOWN - n_others] + others[:n_others]
+    return [c for c in facts if c in chosen]
 
-    # Facts that changed come first; both cards keep the order of the data.
+
+def show_person(settings: Settings) -> None:
+    """What an attacker who knows 12 facts about one person learns from the release."""
+    st.subheader("Follow one person", anchor=False)
+    if SENSITIVE in settings.columns:
+        st.caption(
+            "Income is a protected column here, so l-diversity and t-closeness do not apply, "
+            "and matching records can still give it away."
+        )
+    person = st.session_state.setdefault("person", FIRST_PERSON)
+    df, facts = load_data(), known_facts()
+    before = find_matches(df, df, person, [])
+    # In source order, where the index still says who each record is.
+    after = find_matches(
+        build_release(*settings),
+        comparable_people(settings.method, settings.columns, settings.k),
+        person,
+        ranged_facts(settings.method, settings.columns),
+    )
+
+    protected = [c for c in facts if c in settings.columns]
     changed = [
-        c for c in columns
-        if after and readable(before.values[c]) != readable(after.values[c])
+        c for c in facts if after and readable(before.values[c]) != readable(after.values[c])
     ]
-    chosen = (changed + [c for c in columns if c not in changed])[:FACTS_SHOWN]
-    facts = [c for c in columns if c in chosen]
-    guess_income = SENSITIVE not in columns
+    status = {}
+    if len(protected) < len(facts):
+        for c in facts:
+            # Deletion widens age and country even when they are not protected.
+            open_status = "not protected" if c in changed else "published unchanged"
+            status[c] = "protected" if c in protected else open_status
+    shown = facts_to_show(facts, protected, changed)
 
     left, right = st.columns(2, gap="medium")
     with left.container(border=True, height="stretch", key="original_card"):
         st.markdown("**Original data**")
-        show_matches(before, facts, guess_income)
+        show_matches(before, shown, {})
     with right.container(border=True, height="stretch", key="release_card"):
         st.markdown("**This release**")
         if after is None:
@@ -439,28 +516,23 @@ def show_person(settings: Settings) -> None:
                 "here. Anyone using the data loses their record too."
             )
         else:
-            show_matches(after, facts, guess_income)
+            show_matches(after, shown, {c: f" ({text})" for c, text in status.items()})
 
     st.button(
         "Try another person", icon=":material/shuffle:", on_click=another_person,
         key="another_person",
     )
-    shortened = after and any(readable(v) != readable(v, True) for v in after.values.values())
-    if len(columns) > FACTS_SHOWN or shortened:
-        with st.expander(f"All {len(columns)} facts in full", key="all_facts"):
-            st.table(
-                pd.DataFrame(
-                    {
-                        "Original data": [readable(before.values[c], True) for c in columns],
-                        "This release": [
-                            readable(after.values[c], True) if after else "Deleted"
-                            for c in columns
-                        ],
-                    },
-                    index=[fact_name(c) for c in columns],
-                ),
-                alt="Every protected fact about this person, before and after",
-            )
+    table = {
+        "Original data": [readable(before.values[c], True) for c in facts],
+        "This release": [readable(after.values[c], True) if after else "Deleted" for c in facts],
+    }
+    if status and after:
+        table["Status"] = [status[c].capitalize() for c in facts]
+    with st.expander(f"All {len(facts)} facts in full", key="all_facts"):
+        st.table(
+            pd.DataFrame(table, index=[fact_name(c) for c in facts]),
+            alt="Every fact the attacker knows about this person, before and after",
+        )
 
 
 # ------------------------------------------
@@ -496,30 +568,36 @@ def show_warnings(settings: Settings) -> Settings:
     return settings
 
 
-def show_answer(settings: Settings, measured: dict) -> None:
-    """The main result in one sentence."""
-    n = len(settings.columns)
-    facts = f"these {n} facts" if n != 1 else "this 1 fact"
-    before = original_risk(settings.columns)["uniqueness_ratio"]
-    after = measured["risk"]["uniqueness_ratio"]
+def show_answer(settings: Settings) -> None:
+    """The main result in one sentence, for the same attacker whatever the settings."""
+    facts = known_facts()
     before, after = (
-        f":{'orange' if x else 'blue'}[{per_hundred(x)}]" for x in (before, after)
+        f":{'orange' if x else 'blue'}[{per_hundred(x)}]"
+        for x in (original_singled_out(), release_singled_out(*settings))
     )
     st.header(
-        f"Of every 100 people, an attacker who knows {facts} could single out {before}. "
-        f"In this release: {after}.",
+        f"Of every 100 people, an attacker who knows {len(facts)} facts about them could "
+        f"single out {before}. In this release: {after}.",
         anchor=False,
     )
-    note = (
-        f"This counts only the {n} protected column{'s' if n != 1 else ''}. "
-        "It does not mean the release is risk-free."
+    open_facts = [c for c in facts if c not in settings.columns]
+    if not open_facts:
+        note = f"This release protects all {len(facts)} facts."
+    else:
+        n = len(open_facts)
+        # Deletion widens age and country even when they are not protected.
+        widened = settings.method == DELETION and {"age", "native-country"} & set(open_facts)
+        note = (
+            f"This release protects {len(facts) - n} of the {len(facts)} facts. The other {n} "
+            f"{'is' if n == 1 else 'are'} {'not protected' if widened else 'published unchanged'}."
+        )
+    st.caption(
+        f"{note} This result does not mean the release is risk-free. The attacker could "
+        "still guess some incomes: see below."
     )
-    if SENSITIVE not in settings.columns:
-        note += " The attacker could still guess some incomes: see below."
-    st.caption(note)
 
 
-def show_cost(measured: dict) -> None:
+def show_cost(settings: Settings, measured: dict) -> None:
     st.subheader("What it cost", anchor=False)
     shares = measured["shares"]
     with st.container(horizontal=True, key="cost"):
@@ -536,6 +614,8 @@ def show_cost(measured: dict) -> None:
                 help="The most certain an attacker can be, from the protected columns, that "
                 "any one person earns over $50K. Lower is better.",
             )
+    if "confidence" in shares and not set(known_facts()) <= set(settings.columns):
+        st.caption("The income figure assumes an attacker who knows only the protected columns.")
 
 
 def show_comparison(settings: Settings) -> None:
@@ -554,6 +634,11 @@ def show_comparison(settings: Settings) -> None:
         chart[method] = list(values.values())
         chart[f"{method} (rounded)"] = [pct(v) for v in values.values()]
 
+    if "known" in shares["Deletion"]:
+        st.markdown(
+            "The income measures here assume an attacker who knows **only the protected "
+            f"columns**. The results above use one who always knows {len(known_facts())} facts."
+        )
     st.echarts_chart(
         {
             "legend": {"top": 0, "left": 0},
@@ -598,11 +683,10 @@ def show_comparison(settings: Settings) -> None:
     st.table(table, alt="The same measures as numbers, with one column per method")
     if settings.t is not None:
         st.caption(f"t = {settings.t:g} applies to Mondrian only.")
-    notes = ["Lower is better for every percentage."]
-    if "known" in shares["Deletion"]:
-        notes.append("Income measures assume the attacker knows only the protected columns.")
-    notes.append("Mondrian keeps more detail, so columns left unprotected matter more.")
-    st.caption(" ".join(notes))
+    st.caption(
+        "Lower is better for every percentage. Mondrian keeps more detail, so columns left "
+        "unprotected matter more."
+    )
 
 
 def show_unprotected(settings: Settings) -> None:
@@ -649,7 +733,7 @@ def risk_table(risks: Dict[str, dict]) -> pd.DataFrame:
                 "Smallest group": f"{r['min_equiv_class_size']:,}",
                 "Average group": f"{r['avg_equiv_class_size']:,.1f}",
                 "Largest group": f"{r['max_equiv_class_size']:,}",
-                "Unique people": pct(r["uniqueness_ratio"]),
+                "Unique people (protected columns only)": pct(r["uniqueness_ratio"]),
             }
             for name, r in risks.items()
         }
@@ -704,9 +788,9 @@ def show_results(current: Settings) -> None:
     used = show_warnings(last)
 
     measured = measure_release(*used)
-    show_answer(used, measured)
+    show_answer(used)
     show_person(used)
-    show_cost(measured)
+    show_cost(used, measured)
     show_comparison(used)
     show_unprotected(used)
     show_release(used)

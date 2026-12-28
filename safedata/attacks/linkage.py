@@ -17,7 +17,7 @@ import numpy as np
 import pandas as pd
 from pandas.api.types import is_numeric_dtype
 
-from safedata.core.mondrian import SEPARATOR
+from safedata.core.mondrian import MISSING, SEPARATOR
 
 
 def split_population(
@@ -80,12 +80,49 @@ def _score(
     }
 
 
-def _covers(published: str, values: pd.Series) -> np.ndarray:
-    """Which exact values fall inside a published range or list of values."""
-    if is_numeric_dtype(values):
-        low, _, high = published.partition("-")
-        return values.between(float(low), float(high or low)).to_numpy()
-    return values.isin(published.split(SEPARATOR)).to_numpy()
+def _could_be(published: str, value: object) -> bool:
+    """Whether a published range or list of values could stand for an exact value."""
+    if isinstance(value, str):
+        return value in published.split(SEPARATOR)
+    low, _, high = published.partition("-")
+    return float(low) <= value <= float(high or low)
+
+
+def _count_matches(
+    release: pd.DataFrame, register: pd.DataFrame, ranged: List[str], exact: List[str]
+) -> np.ndarray:
+    """
+    For each person in the register, how many released records could be theirs.
+
+    A record could be theirs if its `ranged` columns contain their values and its
+    `exact` columns are equal. Neither table may have missing values in them.
+    """
+    if not ranged:
+        sizes = release.groupby(exact).size().rename("_n")
+        return register[exact].join(sizes, on=exact)["_n"].fillna(0).to_numpy()
+
+    # Check each distinct value once, then look the answer up for every person.
+    codes = {col: pd.factorize(register[col]) for col in ranged}
+    cache: Dict[Tuple[str, str], np.ndarray] = {}
+    people, box = [], []
+    boxes = release.groupby(ranged, sort=False)
+    for number, key in enumerate(boxes.size().index):
+        idx = None
+        for col, text in zip(ranged, key if isinstance(key, tuple) else (key,)):
+            if (col, text) not in cache:
+                code, values = codes[col]
+                cache[col, text] = np.array([_could_be(text, v) for v in values])[code]
+            mask = cache[col, text]
+            idx = np.flatnonzero(mask) if idx is None else idx[mask[idx]]
+        people.append(idx)
+        box.append(np.full(len(idx), number))
+
+    pairs = register[exact].iloc[np.concatenate(people)].copy()
+    pairs["_person"] = np.concatenate(people)
+    pairs["_box"] = np.concatenate(box)
+    counts = release[exact].assign(_box=boxes.ngroup()).groupby(["_box"] + exact).size()
+    pairs = pairs.merge(counts.rename("_n").reset_index(), on=["_box"] + exact)
+    return np.bincount(pairs["_person"], weights=pairs["_n"], minlength=len(register))
 
 
 def range_linkage_attack(
@@ -106,29 +143,66 @@ def range_linkage_attack(
     ranged = [c for c in known if c in qids]
     exact = [c for c in known if c not in qids]
     reg = register[known].dropna()
-    rel = release.dropna(subset=exact)
+    matches = _count_matches(release.dropna(subset=exact), reg, ranged, exact)
+    return _score(matches, reg.index.isin(release.index), n_published)
 
-    cache: Dict[Tuple[str, str], np.ndarray] = {}
-    people, box = [], []
-    boxes = rel.groupby(ranged, sort=False)
-    for number, key in enumerate(boxes.size().index):
-        idx = None
-        for col, text in zip(ranged, key if isinstance(key, tuple) else (key,)):
-            if (col, text) not in cache:
-                cache[col, text] = _covers(text, reg[col])
-            mask = cache[col, text]
-            idx = np.flatnonzero(mask) if idx is None else idx[mask[idx]]
-        people.append(idx)
-        box.append(np.full(len(idx), number))
 
-    pairs = reg[exact].iloc[np.concatenate(people)].copy()
-    pairs["_person"] = np.concatenate(people)
-    pairs["_box"] = np.concatenate(box)
-    counts = rel[exact].assign(_box=boxes.ngroup()).groupby(["_box"] + exact).size()
-    pairs = pairs.merge(counts.rename("_n").reset_index(), on=["_box"] + exact)
-    matches = np.bincount(pairs["_person"], weights=pairs["_n"], minlength=len(reg))
+def _with_missing(df: pd.DataFrame) -> pd.DataFrame:
+    """Turn missing into a value of its own, as it is when groups are made."""
+    text = [c for c in df if df[c].isna().any() or not is_numeric_dtype(df[c])]
+    return df.assign(**{c: df[c].astype(object).where(df[c].notna(), MISSING) for c in text})
 
-    return _score(matches, reg.index.isin(rel.index), n_published)
+
+def match_counts(
+    release: pd.DataFrame, register: pd.DataFrame, known: List[str], ranged: List[str]
+) -> pd.Series:
+    """
+    For each person in the register, how many released records could be theirs.
+
+    ranged lists the columns published as ranges or lists; the others must be
+    equal, so the register needs the same level of detail there. Unlike the
+    attacks above, a missing value is a value that can match, not a reason to
+    skip the person.
+
+    Every published group is compared with the person's own values. Comparing
+    published text between records would miss groups that overlap.
+    """
+    counts = _count_matches(
+        _with_missing(release[known]),
+        _with_missing(register[known]),
+        [c for c in known if c in ranged],
+        [c for c in known if c not in ranged],
+    )
+    return pd.Series(counts, index=register.index).astype(int)
+
+
+def singled_out_share(
+    release: pd.DataFrame, register: pd.DataFrame, known: List[str], ranged: List[str]
+) -> float:
+    """
+    The share of the register with exactly one match that really is them.
+
+    A released person always matches their own record, so a single match is
+    theirs. The index is used only for this check.
+    """
+    single = match_counts(release, register, known, ranged) == 1
+    return float((single & register.index.isin(release.index)).mean())
+
+
+def matching_records(
+    release: pd.DataFrame, person: pd.Series, known: List[str], ranged: List[str]
+) -> pd.DataFrame:
+    """The released records that could be this one person, as match_counts counts them."""
+    published = _with_missing(release[known])
+    match = np.ones(len(release), dtype=bool)
+    for col in known:
+        value = MISSING if pd.isna(person[col]) else person[col]
+        if col in ranged:
+            fits = [text for text in published[col].unique() if _could_be(text, value)]
+            match &= published[col].isin(fits).to_numpy()
+        else:
+            match &= (published[col] == value).to_numpy()
+    return release[match]
 
 
 def row_order_attack(release: pd.DataFrame, source: pd.DataFrame) -> float:
