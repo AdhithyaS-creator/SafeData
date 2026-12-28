@@ -1,50 +1,94 @@
 # SPEC
 
-Stop SafeData's released CSV from leaking the original row order.
+Make the SafeData results page intuitive for someone who has never heard of
+k-anonymity, by showing what an attacker learns about one person before and
+after. UI only: no anonymisation, attack or metric result may change.
 
-## Why
+## 1. Sidebar
 
-Releases keep the source row order. Mondrian deletes nobody, so row i of the CSV
-is person i, and anyone holding the source list in its original order can
-re-identify everyone. Deletion keeps the remaining people in sequence too.
+- Heading "How much protection?" with three presets and one line on each:
+  - Light: 4 basic columns, deletion, k=5, no l-diversity, no t
+  - Balanced (default): all except income, Mondrian, k=5, L=2, t=0.5
+  - Strict: all except income, Mondrian, k=10, L=2, t=0.3
+- Put all the existing controls in a collapsed "Fine-tune" section. Choosing a
+  preset sets them. Changing one shows the preset as "Custom".
+- Keep Run Analysis as the primary button.
+- On first load, show the Balanced results straight away instead of
+  instructions.
 
-## 1. Fix
+## 2. Results page, in this order
 
-- Add a small function in safedata/core that prepares a release for publishing:
-  sort by all published columns, left to right, and drop the original index.
-- The result must depend only on the published values, never on the input order.
-- Do not shuffle with a fixed seed: the code is public, so it can be reversed.
-- Use it for both the dashboard's CSV and its preview, so they match.
-- Do NOT sort inside Mondrian, k-anonymity, l-diversity or build_release. The
-  measurements use the original index to know who each record is.
+a) One large sentence: "Of every 100 people, an attacker who knows these N facts
+   could single out X. In this release: Y." Under it, say that this counts only
+   the protected columns and does not mean the release is risk-free. Write
+   "fewer than 1" rather than rounding a small value to 0.
 
-## 2. Attack
+b) "Follow one person": two cards side by side.
+   - Original data: the person's values, one person icon per match, and the
+     result. If there is one match, the attacker has found them and their
+     income.
+   - This release: the published ranges, the icons for their group, the number
+     of matches, and the attacker's best guess at income with its likelihood.
+   - Show about six protected columns, choosing those that changed first, with
+     the rest in an expander. Shorten long lists, such as "Adm-clerical or 4
+     others".
+   - Show at most 40 icons, then "and N more".
+   - "Try another person" picks a random person. Changing settings keeps the
+     same person, so the effect of the settings is visible.
+   - Start with a person who is unique in the original data and whose group in
+     the Balanced release has 10 to 20 people.
 
-- Add a function to safedata/attacks/linkage.py for an attacker who has the
-  source list in order and assumes row i of the release is person i. It returns
-  the share of the people meant for release who are matched correctly. Handle a
-  release that is shorter than the source list.
-- True identities are used only to score the attack, never to make the match.
+c) "What it cost": people removed, detail lost, and the highest confidence that
+   anyone is a high earner.
 
-## 3. Tests
+d) Then the existing method comparison, columns not protected, preview, CSV and
+   details.
 
-- The attack by hand on a small table, including a shorter release.
-- On Adult with Mondrian it scores 100% before the fix and under 1% after.
-- Shuffling the input rows of an already built release gives an identical CSV,
-  for both methods, including rows with missing values.
-- Sorting changes only the order: same records, same counts.
-- The dashboard CSV and preview are both in the published order.
-- All existing measures are unchanged.
+## 3. Which table to use
 
-## 4. README
+- "Follow one person" must use build_release, whose index still says who each
+  record is. Do not use published_release or prepare_release there: they are
+  sorted and the index is reset, so the wrong person would be shown.
+- The preview and CSV must keep using published_release.
 
-- Add a short section on the row-order leak: what it was, how it was found
-  (checking the downloaded file, because the linkage attack only compared
-  values), the before and after result, and why a fixed seed would not fix it.
-- State the limit: the attacker needs the source list in its original order.
+## 4. Honesty
+
+- If the person was deleted, say so plainly.
+- If everyone in the group has the same income, say the attacker knows it for
+  certain, even though they cannot tell which record is the person.
+- If the original data has several matches, do not say they were found.
+- If income is a protected column, leave out the income guess.
+- The person's results always come from the last run, like all other results,
+  and never from unsaved sidebar changes.
+- Never call a release "safe" or "anonymous", and do not use green ticks.
+
+## 5. Look
+
+- Orange means exposed and blue means hidden in a group, across the whole page.
+  Give the comparison chart two other colours, so they do not clash.
+- Never rely on colour alone: the text must say the same thing.
+- Use Streamlit's own components and theming. No custom CSS or HTML.
+- Keep it readable at laptop width.
+
+## 6. Tests
+
+- Each preset gives exactly the settings above, and changing a control shows
+  "Custom".
+- The match counts equal the real group sizes in the data, for both methods.
+- The release card shows the same person as the original card: their exact
+  values fit the published ranges.
+- Every case in section 4, including a deleted person and a group with one
+  income value.
+- The same person is kept after a settings change.
+- Keep every behaviour the current tests cover, updated for the new default,
+  including the published order of the preview and CSV.
+
+## 7. README
+
+- Update the dashboard description and retake docs/dashboard.png and
+  docs/risk_utility.png.
 
 ## Constraints
 
-Plain English and UK spelling. No new dependencies. Do not rerun
-scripts.run_utility, as no result in it should change. Leave CSV upload, entropy
+Plain English and UK spelling. No new dependencies. Leave CSV upload, entropy
 l-diversity and differential privacy out of this PR.
