@@ -18,6 +18,7 @@ from app.dashboard import (
     measure_release,
     pct,
 )
+from safedata.core.publish import prepare_release
 
 APP = str(Path(__file__).resolve().parents[1] / "app" / "dashboard.py")
 STALE = "Settings changed. Run again to update."
@@ -229,13 +230,27 @@ def test_csv_matches_the_last_run_not_the_sidebar(downloads):
     assert STALE in notices(app)
 
     columns = tuple(BASIC_COLUMNS)
-    expected = build_release(MONDRIAN, columns, 5, True, 0.5)
+    expected = prepare_release(build_release(MONDRIAN, columns, 5, True, 0.5))
     assert downloads[-1] == expected.to_csv(index=False).encode("utf-8")
     assert len(pd.read_csv(io.BytesIO(downloads[-1]))) == 48842
 
     app.button(key="run").click().run()
-    expected = build_release(DELETION, columns, 20, True, None)
+    expected = prepare_release(build_release(DELETION, columns, 20, True, None))
     assert downloads[-1] == expected.to_csv(index=False).encode("utf-8")
+
+
+@pytest.mark.parametrize("method", [DELETION, MONDRIAN])
+def test_csv_and_preview_are_in_the_published_order(method, downloads):
+    app = run(method)
+    release = build_release(method, tuple(BASIC_COLUMNS), 5, True, None)
+    expected = prepare_release(release)
+    csv = downloads[-1].decode("utf-8")
+    assert csv == expected.to_csv(index=False)
+    assert csv != release.to_csv(index=False)
+
+    preview = app.dataframe[0].value
+    assert preview.index.tolist() == list(range(50))  # no original row numbers
+    assert csv.startswith(preview.to_csv(index=False))
 
 
 # ---------- Values ----------

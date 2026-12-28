@@ -1,93 +1,50 @@
 # SPEC
 
-Redesign the SafeData dashboard so results are easy to find and understand.
-This changes the UI only: no anonymisation, attack or metric result may change.
+Stop SafeData's released CSV from leaking the original row order.
 
-## 1. Fix these problems
+## Why
 
-- Run Analysis appears to do nothing, because results open in the second tab.
-- Clicking Download CSV or changing any sidebar control wipes the results.
-- The table heading ">50K earners identified at >=75%" loses its ">" because it
-  is read as markdown. Use "High earners (over $50K)" wording everywhere.
-- The method comparison is at the bottom of a very long page.
+Releases keep the source row order. Mondrian deletes nobody, so row i of the CSV
+is person i, and anyone holding the source list in its original order can
+re-identify everyone. Deletion keeps the remaining people in sequence too.
 
-## 2. Behaviour
+## 1. Fix
 
-- Keep the settings of the last run in session state and draw results from
-  those, so results survive a download or a sidebar change.
-- If the sidebar no longer matches the last run, keep the old results and show
-  "Settings changed. Run again to update." The CSV must always match the
-  results on screen.
-- Cache slow work so redrawing the page does not recompute it.
-- Before the first run, show a short explanation of what to do.
+- Add a small function in safedata/core that prepares a release for publishing:
+  sort by all published columns, left to right, and drop the original index.
+- The result must depend only on the published values, never on the input order.
+- Do not shuffle with a fixed seed: the code is public, so it can be reversed.
+- Use it for both the dashboard's CSV and its preview, so they match.
+- Do NOT sort inside Mondrian, k-anonymity, l-diversity or build_release. The
+  measurements use the original index to know who each record is.
 
-## 3. Sidebar
+## 2. Attack
 
-- Group the controls: columns to protect, method, protection level.
-- Use plain names instead of Mode A to D: "Basic (4 columns)", "All except
-  income", "Every column (stress test)", "Custom".
-- Add short help text for k, l-diversity and t-closeness.
-- Show the t slider only when t-closeness is on, and offer t only for Mondrian.
-- Make Run Analysis the primary button. Keep today's default settings.
+- Add a function to safedata/attacks/linkage.py for an attacker who has the
+  source list in order and assumes row i of the release is person i. It returns
+  the share of the people meant for release who are matched correctly. Handle a
+  release that is shorter than the source list.
+- True identities are used only to score the attack, never to make the match.
 
-## 4. Results, in this order
+## 3. Tests
 
-a) One line with the settings used, and any warnings.
+- The attack by hand on a small table, including a shorter release.
+- On Adult with Mondrian it scores 100% before the fix and under 1% after.
+- Shuffling the input rows of an already built release gives an identical CSV,
+  for both methods, including rows with missing values.
+- Sorting changes only the order: same records, same counts.
+- The dashboard CSV and preview are both in the published order.
+- All existing measures are unchanged.
 
-b) Headline figures for the chosen release: unique people before and after,
-   records deleted, information lost, and highest confidence that someone earns
-   over $50K. Leave out income figures when income is a protected column.
+## 4. README
 
-c) Method comparison: one simple chart of the percentage measures for both
-   methods, then a table with measures as rows and methods as columns.
-
-d) The columns that were not protected, with a note that they are released
-   unchanged and an attacker may know them.
-
-e) Preview and Download CSV.
-
-f) Collapsed details: group sizes, the generalisation-only step, TV distance,
-   mean and std error, and the l-diversity report as a table instead of JSON.
-
-- Move the dataset profile and QID analysis to a separate "Dataset" view, so
-  results are visible straight after a run.
-- Never call a release "safe" or "anonymous", and do not use green ticks. Keep
-  the current l-diversity and t-closeness warnings.
-
-## 5. Look
-
-- Clean and professional, with a short title: "SafeData", and one line under it.
-- Add a theme in .streamlit/config.toml. .gitignore excludes all of .streamlit/,
-  so change it to ignore only .streamlit/secrets.toml.
-- Use the chart colours from scripts/run_attacks.py (#257de0, #f47230, #00b894).
-- Thousands separators, and percentages to one decimal place, except show
-  "<0.1%" for small non-zero values so they never look like zero.
-- Use Streamlit's own components and theming. No custom CSS or HTML.
-- Readable at laptop width and in both light and dark mode.
-
-## 6. Tests
-
-- Give widgets keys and find them by key instead of by position.
-- Keep every behaviour the current dashboard tests cover.
-- Add tests: results survive a sidebar change, the changed-settings notice
-  appears, the CSV matches the last run rather than the current sidebar, and
-  income figures are hidden when income is protected.
-- Regression check, with All except income, Mondrian, k=5, L=2, t=0.5:
-  - Mondrian: 0% deleted, 15.84% information lost, 2,860 groups, 51.21% known at
-    >=90%, 73.92% highest confidence
-  - Deletion: 84.89% deleted, 85.04% information lost, 579 groups, 1.34% known at
-    >=90%, 95.65% highest confidence
-
-  Check the underlying values, not the rounded text.
-
-## 7. README
-
-- Update the dashboard description and the QID mode names.
-- Retake docs/dashboard.png and docs/risk_utility.png if you can take browser
-  screenshots. If not, leave them and tell me which settings to use.
+- Add a short section on the row-order leak: what it was, how it was found
+  (checking the downloaded file, because the linkage attack only compared
+  values), the before and after result, and why a fixed seed would not fix it.
+- State the limit: the attacker needs the source list in its original order.
 
 ## Constraints
 
-Plain English and UK spelling. No new dependencies. If you use a newer Streamlit
-feature, raise the minimum version in requirements.txt to match. Leave CSV
-upload, entropy l-diversity and differential privacy out of this PR.
+Plain English and UK spelling. No new dependencies. Do not rerun
+scripts.run_utility, as no result in it should change. Leave CSV upload, entropy
+l-diversity and differential privacy out of this PR.

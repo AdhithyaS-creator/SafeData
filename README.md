@@ -28,8 +28,8 @@ The adversary knows the QID values of a target (for example from a voter roll or
 - **t-closeness** (Mondrian only): keeps each group's mix of sensitive values within a distance *t* of everyone's, which limits how confidently a value can be inferred.
 - **Utility measurement**: income-model accuracy, information loss, suppression rate, total-variation distance for categorical columns, and relative mean/std error for numeric columns.
 - **Choice of columns to protect**: in the dashboard, *Basic (4 columns)*, *All except income* (the strongest setting with Mondrian and l-diversity), *Every column (stress test)* and *Custom*. The command line calls these policy, full and custom, and does not offer *All except income*.
-- **Attack simulation**: linkage, homogeneity and background-knowledge attacks run against the released data, plus how confidently an attacker can infer income.
-- **Interactive dashboard (Streamlit)**: choose the columns to protect, the method and the protection level, then see the headline figures, a chart and table comparing both methods, the columns left unprotected, and a preview to download as a CSV. Results stay on screen until the next run, and the CSV always matches them.
+- **Attack simulation**: linkage, row-order, homogeneity and background-knowledge attacks run against the released data, plus how confidently an attacker can infer income.
+- **Interactive dashboard (Streamlit)**: choose the columns to protect, the method and the protection level, then see the headline figures, a chart and table comparing both methods, the columns left unprotected, and a preview to download as a CSV. Results stay on screen until the next run, and the CSV always matches them. The release is sorted by its own values, so it does not show the [original row order](#row-order-a-leak-outside-the-values).
 - **CLI pipeline**: the same analysis from the terminal, for benchmarking.
 
 ## Design principles
@@ -105,6 +105,23 @@ Published people correctly re-identified (mean of 10 random splits, standard dev
 Each extra level of L withstands one more fact.
 
 **What distinct l-diversity misses.** It counts values, not how common they are. Even with L = 2, an attacker can state the true income of 30.7% of people with at least 90% confidence (35.6% without it). Entropy l-diversity and t-closeness target this gap; [t-closeness](#t-closeness-limiting-how-confident-an-attacker-can-be) is built into Mondrian.
+
+### Row order: a leak outside the values
+
+The dashboard used to publish records in the same order as the source file. Mondrian deletes nobody, so row 1 of the CSV was person 1, row 2 was person 2, and so on. Anyone holding the source list in its original order could name every record without looking at a single value.
+
+The linkage attack above missed this, because it only compares values. It was found by checking the downloaded file itself.
+
+The CSV and its preview are now sorted by every published column, left to right, and the original row numbers are dropped. `row_order_attack` guesses that row *i* is person *i*. On all 48,842 records, with Mondrian at *k* = 5 and L = 2:
+
+| Columns protected | Matched before | Matched after |
+|---|---|---|
+| 4 | 100% | 0.004% |
+| 12 | 100% | 0.002% |
+
+- **Deletion leaked its order too.** This simple attack scores under 1% on it even before the fix, because one deleted person shifts every later row. That is not proof of safety: the people left were still in sequence, which a cleverer attacker could use to line them up.
+- **Shuffling with a fixed seed would not fix it.** The code is public, so anyone could repeat the same shuffle and undo it. The sorted order depends only on the published values, so there is nothing to undo.
+- **The limit:** the attacker needs the source list in its original order, such as an export from the same system. Sorting removes only this leak; the attacks on the values work as before.
 
 ### Limits of the attacks
 
@@ -219,7 +236,7 @@ SafeData/
 ├── scripts/run_attacks.py    # Attacks the release, writes results/ and the chart
 ├── scripts/run_utility.py    # Income model and information loss against privacy
 ├── safedata/attacks/
-│   ├── linkage.py            # Re-identification against an outside register
+│   ├── linkage.py            # Re-identification against an outside register, or by row order
 │   └── inference.py          # Homogeneity, background-knowledge and confidence attacks
 ├── safedata/core/
 │   ├── profiler.py           # Dataset profiling + QID suggestions
@@ -229,6 +246,7 @@ SafeData/
 │   ├── kanon.py              # k-anonymity (generalisation + suppression)
 │   ├── ldiversity.py         # Distinct l-diversity
 │   ├── mondrian.py           # Mondrian k-anonymity, with optional l-diversity and t-closeness
+│   ├── publish.py            # Sorts a release so it does not show the source order
 │   ├── income_model.py       # Trains on a release, tests on held-out people
 │   └── utility.py            # Utility metrics, including information loss
 ├── tests/                    # pytest suite, run by GitHub Actions

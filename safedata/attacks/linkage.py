@@ -129,3 +129,26 @@ def range_linkage_attack(
     matches = np.bincount(pairs["_person"], weights=pairs["_n"], minlength=len(reg))
 
     return _score(matches, reg.index.isin(rel.index), n_published)
+
+
+def row_order_attack(release: pd.DataFrame, source: pd.DataFrame) -> float:
+    """
+    Guess that row i of the release is person i of the source list.
+
+    source holds the people meant for release, in their original order. Returns
+    the share of them matched correctly. People with no row at their position,
+    because the release is shorter, count as not matched.
+
+    The release's index must still say who each record is. It is used only to
+    score the guesses, never to make them. Do not pass a table whose index has
+    been reset: its row numbers would look like perfect guesses.
+
+    This is the simplest version of the attack. One deleted person shifts every
+    later row, so a low score does not show that the order is hidden.
+    """
+    if not source.index.is_unique:
+        raise ValueError("The index identifies people, so it must be unique.")
+    n = min(len(release), len(source))
+    guesses = source.index[:n].to_numpy()
+    truth = release.index[:n].to_numpy()
+    return float((guesses == truth).sum()) / len(source)

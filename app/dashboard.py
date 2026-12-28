@@ -25,6 +25,7 @@ from safedata.core.kanon import enforce_k_anonymity, generalise
 from safedata.core.ldiversity import enforce_l_diversity
 from safedata.core.mondrian import Mondrian
 from safedata.core.profiler import DataProfiler
+from safedata.core.publish import prepare_release
 from safedata.core.qid_selector import analyse_qid_candidates
 from safedata.core.risk import RiskAssessor
 from safedata.core.utility import (
@@ -97,7 +98,7 @@ def dataset_profile() -> dict:
 def build_release(
     method: str, columns: Tuple[str, ...], k: int, l_diversity: bool, t: Optional[float]
 ) -> pd.DataFrame:
-    """The table to publish. t is ignored by the deletion method."""
+    """The release in source order, for measuring. t is ignored by the deletion method."""
     df, qids = load_data(), list(columns)
     if method == MONDRIAN:
         sensitive = SENSITIVE if l_diversity or t is not None else None
@@ -143,11 +144,19 @@ def original_risk(columns: Tuple[str, ...]) -> dict:
     return RiskAssessor(load_data(), list(columns)).risk_report()
 
 
+@st.cache_data(show_spinner="Preparing the release...", max_entries=5)
+def published_release(
+    method: str, columns: Tuple[str, ...], k: int, l_diversity: bool, t: Optional[float]
+) -> pd.DataFrame:
+    """The table to publish, which no longer shows the source order."""
+    return prepare_release(build_release(method, columns, k, l_diversity, t))
+
+
 @st.cache_data(show_spinner="Preparing the CSV...", max_entries=5)
 def release_csv(
     method: str, columns: Tuple[str, ...], k: int, l_diversity: bool, t: Optional[float]
 ) -> bytes:
-    release = build_release(method, columns, k, l_diversity, t)
+    release = published_release(method, columns, k, l_diversity, t)
     return release.to_csv(index=False).encode("utf-8")
 
 
@@ -378,12 +387,15 @@ def show_unprotected(settings: Settings) -> None:
 
 def show_release(settings: Settings) -> None:
     st.subheader("Release")
-    release = build_release(*settings)
+    release = published_release(*settings)
     st.dataframe(
         release.head(50), hide_index=True, height=300, key="preview",
         alt="The first 50 records of the release",
     )
-    st.caption(f"First 50 of {len(release):,} records.")
+    st.caption(
+        f"First 50 of {len(release):,} records, sorted by their published values so that "
+        "the original row order is not released."
+    )
     st.download_button(
         "Download CSV",
         release_csv(*settings),
