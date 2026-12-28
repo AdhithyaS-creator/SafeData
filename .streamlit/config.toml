@@ -1,7 +1,8 @@
-# Chart colours match scripts/run_attacks.py. In light mode the primary blue is a
-# darker shade, so white button text is easy to read.
+# On the page, orange means exposed and blue means hidden in a group, so the
+# chart uses two other colours. In light mode the primary blue is a darker shade,
+# so white button text is easy to read.
 [theme]
-chartCategoricalColors = ["#257de0", "#f47230", "#00b894"]
+chartCategoricalColors = ["#00a383", "#8e5bd0"]
 baseRadius = "0.5rem"
 metricValueFontSize = "1.75rem"
 headingFontSizes = ["2.25rem", "1.75rem", "1.5rem", "1.25rem", "1.125rem", "1rem"]
