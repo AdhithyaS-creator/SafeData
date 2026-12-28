@@ -3,7 +3,11 @@ import math
 import pandas as pd
 import pytest
 
-from safedata.attacks.inference import exposed_share
+from safedata.attacks.inference import (
+    exposed_share,
+    highest_confidence,
+    identified_share,
+)
 from safedata.attacks.linkage import linkage_attack, split_population
 from safedata.core.kanon import enforce_k_anonymity, generalise
 from safedata.core.ldiversity import enforce_l_diversity
@@ -84,3 +88,28 @@ def test_l_diversity_resists_l_minus_2_facts(adult, policy_qids, level):
     release = enforce_k_anonymity(adult, policy_qids, 5)
     out, _ = enforce_l_diversity(release, policy_qids, "occupation", L=level)
     assert exposed_share(out, policy_qids, "occupation", ruled_out=level - 2) == 0.0
+
+
+def test_identified_share_by_hand(groups):
+    # X is 4 of 4 in g1, 3 of 4 in g2 and 2 of 4 in g3: nine X in all.
+    assert identified_share(groups, ["q"], "s", "X", 0.75) == pytest.approx(7 / 9)
+    assert identified_share(groups, ["q"], "s", "X", 0.8) == pytest.approx(4 / 9)
+    assert identified_share(groups, ["q"], "s", "Z", 0.75) == 0.0
+
+
+def test_highest_confidence_by_hand(groups):
+    assert highest_confidence(groups, ["q"], "s", "X") == 1.0
+    assert highest_confidence(groups, ["q"], "s", "Y") == pytest.approx(1 / 4)
+
+
+def test_groups_count_people_with_missing_values():
+    # One of the two known values is X, but the group holds four people.
+    df = pd.DataFrame({"q": ["g"] * 4, "s": ["X", "Y", None, None]})
+    assert highest_confidence(df, ["q"], "s", "X") == pytest.approx(1 / 4)
+    assert identified_share(df, ["q"], "s", "X", 0.5) == 0.0
+
+
+def test_new_measures_on_empty_release(groups):
+    empty = groups.iloc[:0]
+    assert identified_share(empty, ["q"], "s", "X", 0.75) == 0.0
+    assert highest_confidence(empty, ["q"], "s", "X") == 0.0

@@ -7,6 +7,9 @@ values in that group.
   - Homogeneity attack: everyone in the group shares one value.
   - Background-knowledge attack: the attacker can also rule some values out
     ("she is not a doctor"), which may leave only one.
+
+The last two functions ask about one value, such as a high income: how many of
+the people who have it can be picked out, and how sure the attacker can be.
 """
 
 from typing import List
@@ -47,3 +50,37 @@ def exposed_share(
         remaining = total - wrong[:, :ruled_out].sum(axis=1)
         exposed += true[(true > 0) & (true >= confidence * remaining)].sum()
     return float(exposed / len(data))
+
+
+def _value_share(release: pd.DataFrame, qids: List[str], sensitive: str, value) -> pd.Series:
+    """For each person, the fraction of their whole group that has the value."""
+    has_value = release[sensitive] == value
+    return has_value.groupby(
+        [release[q] for q in qids], observed=True, dropna=False
+    ).transform("mean")
+
+
+def identified_share(
+    release: pd.DataFrame,
+    qids: List[str],
+    sensitive: str,
+    value,
+    confidence: float,
+) -> float:
+    """
+    Of the released people whose true value is the given one, the share in a
+    group where at least the given fraction of people has it.
+
+    Groups count everyone in them, including people with a missing value.
+    """
+    has_value = release[sensitive] == value
+    if not has_value.any():
+        return 0.0
+    return float((_value_share(release, qids, sensitive, value)[has_value] >= confidence).mean())
+
+
+def highest_confidence(release: pd.DataFrame, qids: List[str], sensitive: str, value) -> float:
+    """The highest fraction of people with the given value in any group."""
+    if release.empty:
+        return 0.0
+    return float(_value_share(release, qids, sensitive, value).max())

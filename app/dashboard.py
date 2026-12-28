@@ -1,4 +1,5 @@
 from pathlib import Path
+from typing import Optional
 import sys
 import pandas as pd
 import streamlit as st
@@ -12,7 +13,7 @@ from safedata.core.profiler import DataProfiler
 from safedata.core.risk import RiskAssessor
 from safedata.core.kanon import enforce_k_anonymity, generalise
 from safedata.core.mondrian import Mondrian
-from safedata.attacks.inference import exposed_share
+from safedata.attacks.inference import exposed_share, highest_confidence, identified_share
 from safedata.core.utility import (
     information_loss,
     suppression_rate,
@@ -25,6 +26,7 @@ from safedata.core.ldiversity import enforce_l_diversity
 SUPPRESSION = "Fixed bins + deletion"
 MONDRIAN = "Mondrian (adaptive ranges)"
 SENSITIVE = "income"
+HIGH_INCOME = ">50K"
 
 
 def pct(x: float) -> str:
@@ -125,17 +127,37 @@ def show_risk(risk: dict) -> None:
 
 
 @st.cache_data(show_spinner="Running Mondrian...")
-def mondrian_release(df, qids, k_value: int, enable_ldiv: bool) -> pd.DataFrame:
-    sensitive, level = (SENSITIVE, 2) if enable_ldiv else (None, 1)
-    return Mondrian(qids, k_value, sensitive, level).fit(df).release()
+def mondrian_release(
+    df, qids, k_value: int, enable_ldiv: bool, t: Optional[float] = None
+) -> pd.DataFrame:
+    sensitive = SENSITIVE if enable_ldiv or t is not None else None
+    return Mondrian(qids, k_value, sensitive, 2 if enable_ldiv else 1, t).fit(df).release()
 
 
-def show_comparison(df, qids, k_value: int, enable_ldiv: bool) -> None:
+def income_measures(df, release, qids) -> dict:
+    """What an attacker learns about income. Deleted people count as safe."""
+    kept = len(release) / len(df)
+    kept_earners = (release[SENSITIVE] == HIGH_INCOME).sum() / (df[SENSITIVE] == HIGH_INCOME).sum()
+    known = exposed_share(release, qids, SENSITIVE, confidence=0.9)
+    identified = identified_share(release, qids, SENSITIVE, HIGH_INCOME, 0.75)
+    return {
+        "People whose income is revealed": pct(exposed_share(release, qids, SENSITIVE) * kept),
+        "Income known at ≥90% confidence": pct(known * kept),
+        ">50K earners identified at ≥75%": pct(identified * kept_earners),
+        "Highest confidence of >50K": pct(
+            highest_confidence(release, qids, SENSITIVE, HIGH_INCOME)
+        ),
+    }
+
+
+def show_comparison(
+    df, qids, k_value: int, enable_ldiv: bool, t: Optional[float] = None
+) -> None:
     """Both methods on the same data and settings."""
     deleted = enforce_k_anonymity(df, qids=qids, k=k_value)
     if enable_ldiv:
         deleted, _ = enforce_l_diversity(deleted, qids, SENSITIVE, L=2)
-    ranges = mondrian_release(df, qids, k_value, enable_ldiv)
+    ranges = mondrian_release(df, qids, k_value, enable_ldiv, t)
 
     # enforce_k_anonymity leaves data alone if it is already k-anonymous.
     already = RiskAssessor(df, qids).equivalence_class_sizes().min() >= k_value
@@ -146,29 +168,35 @@ def show_comparison(df, qids, k_value: int, enable_ldiv: bool) -> None:
         (SUPPRESSION, deleted, fixed),
         (MONDRIAN, ranges, ranges),
     ]:
-        row = {
-            "Method": name,
+        row = {"Method": name}
+        if t is not None:
+            row["t-closeness"] = f"t = {t:g}" if name == MONDRIAN else "not applied"
+        row |= {
             "Records deleted": pct(suppression_rate(df, release)),
             "Information lost": pct(information_loss(df, general, release.index)),
             "Groups": RiskAssessor(release, qids).risk_report()["num_equivalence_classes"],
         }
         if SENSITIVE not in qids:
-            share = exposed_share(release, qids, SENSITIVE) * len(release) / len(df)
-            row["People whose income is revealed"] = pct(share)
+            row |= income_measures(df, release, qids)
         rows.append(row)
 
     with st.container(border=True):
         st.markdown(f"### Method Comparison (k = {k_value}, L = {2 if enable_ldiv else 1})")
         st.table(pd.DataFrame(rows).set_index("Method"))
+        if t is not None:
+            st.caption(f"t = {t:g} applies to the Mondrian row only.")
         st.caption(
             "Mondrian keeps more detail, so columns you do not select as QIDs matter more. "
             "Select every column an attacker could know, and turn on l-diversity."
         )
 
 
-def run_mondrian(df, qids, k_value: int, enable_ldiv: bool) -> pd.DataFrame:
-    release = mondrian_release(df, qids, k_value, enable_ldiv)
+def run_mondrian(
+    df, qids, k_value: int, enable_ldiv: bool, t: Optional[float] = None
+) -> pd.DataFrame:
+    release = mondrian_release(df, qids, k_value, enable_ldiv, t)
     label = f"k = {k_value}" + (", L = 2" if enable_ldiv else "")
+    label += f", t = {t:g}" if t is not None else ""
     with st.container(border=True):
         st.markdown(f"### Mondrian (Final Released Dataset) — {label}")
         show_risk(RiskAssessor(release, qids).risk_report())
@@ -180,7 +208,14 @@ def run_mondrian(df, qids, k_value: int, enable_ldiv: bool) -> pd.DataFrame:
     return release
 
 
-def run_pipeline(df, qids, k_value: int, enable_ldiv: bool, method: str = SUPPRESSION):
+def run_pipeline(
+    df,
+    qids,
+    k_value: int,
+    enable_ldiv: bool,
+    method: str = SUPPRESSION,
+    t: Optional[float] = None,
+):
     st.subheader("Risk–Utility Analysis")
 
     if not qids:
@@ -194,6 +229,15 @@ def run_pipeline(df, qids, k_value: int, enable_ldiv: bool, method: str = SUPPRE
         st.warning("`income` is one of the QIDs, so l-diversity on income does not apply.")
         enable_ldiv = False
 
+    if t is not None and SENSITIVE in qids:
+        st.warning("`income` is one of the QIDs, so t-closeness on income does not apply.")
+        t = None
+
+    if t is not None and not enable_ldiv:
+        st.warning(
+            "t-closeness is on without l-diversity, so some incomes may still be fully certain."
+        )
+
     # ---------- 1) RAW RISK ----------
     assessor_raw = RiskAssessor(df, qids)
     risk_raw = assessor_raw.risk_report()
@@ -206,8 +250,8 @@ def run_pipeline(df, qids, k_value: int, enable_ldiv: bool, method: str = SUPPRE
         st.caption("Baseline risk prior to anonymisation.")
 
     if method == MONDRIAN:
-        release = run_mondrian(df, qids, k_value, enable_ldiv)
-        show_comparison(df, qids, k_value, enable_ldiv)
+        release = run_mondrian(df, qids, k_value, enable_ldiv, t)
+        show_comparison(df, qids, k_value, enable_ldiv, t)
         return release
 
     # ---------- 2) K-ANON (GENERALISATION ONLY) ----------
@@ -352,6 +396,17 @@ def main():
 
         enable_ldiv = st.sidebar.checkbox("Apply L-Diversity (Distinct)", value=False)
 
+        # Only Mondrian can apply t, so the download would not match with deletion.
+        is_mondrian = method == MONDRIAN
+        enable_t = st.sidebar.checkbox(
+            "Apply t-Closeness (Mondrian only)", value=False, disabled=not is_mondrian
+        )
+        t_value = st.sidebar.slider(
+            "t (lower is stricter)", 0.05, 0.75, 0.5, step=0.05,
+            disabled=not (is_mondrian and enable_t),
+        )
+        t = t_value if is_mondrian and enable_t else None
+
         if mode == "Full Suggested (Mode A)":
             qids = summary["suggested_qids"]
 
@@ -369,7 +424,7 @@ def main():
             )
 
         if st.sidebar.button("Run Analysis"):
-            df_final = run_pipeline(df, qids, k_value, enable_ldiv, method)
+            df_final = run_pipeline(df, qids, k_value, enable_ldiv, method, t)
 
             if df_final is not None:
                 st.markdown("### Download Final Anonymised Dataset")

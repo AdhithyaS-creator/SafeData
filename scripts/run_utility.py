@@ -5,7 +5,8 @@ for both anonymisation methods.
     python -m scripts.run_utility
 
 Writes results/utility.csv, results/suppression_by_group.csv,
-results/loss_by_group.csv, docs/privacy_utility.png and docs/methods.png.
+results/loss_by_group.csv, docs/privacy_utility.png, docs/methods.png and
+docs/t_closeness.png.
 Seeds are fixed, so the numbers are reproducible.
 """
 
@@ -17,7 +18,11 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import pandas as pd
 
-from safedata.attacks.inference import exposed_share
+from safedata.attacks.inference import (
+    exposed_share,
+    highest_confidence,
+    identified_share,
+)
 from safedata.attacks.linkage import (
     linkage_attack,
     range_linkage_attack,
@@ -40,6 +45,7 @@ PROTECTED = {
     "12 columns": EVERYTHING,
 }
 SEEDS = range(10)
+TS = [0.5, 0.4, 0.3, 0.2, 0.13]
 
 
 def birthplace(df: pd.DataFrame) -> pd.Series:
@@ -57,23 +63,31 @@ def run_seed(seed: int) -> tuple:
     people, register = split_population(df, seed=seed)
     held_out = df.drop(people.index)
     n = len(people)
+    earners = (people["income"] == ">50K").sum()
     born_abroad = birthplace(held_out) == "Non-US"
     rows, deleted, loss = [], {}, {}
 
-    def record(method, name, k, level, release, general, test, attack):
+    def record(method, name, k, level, release, general, test, attack, t=None):
         """general: everyone in the release's format, before any deletion."""
+        qids = PROTECTED[name]
+        released_earners = (release["income"] == ">50K").sum()
         scores = score_release(release, test, born_abroad)
         rows.append(
             {
-                "seed": seed, "method": method, "protected": name, "k": k, "L": level,
+                "seed": seed, "method": method, "protected": name, "k": k, "L": level, "t": t,
                 "suppressed": 1 - len(release) / n,
                 "information_loss": information_loss(people, general, release.index),
                 "reid_6_known": attack(release, WIDER),
                 "reid_8_known": attack(release, WIDEST),
                 "reid_12_known": attack(release, EVERYTHING),
                 # Share of everyone, like the rates above: deleted people are safe.
-                "income_certain": exposed_share(release, PROTECTED[name], "income")
+                "income_certain": exposed_share(release, qids, "income")
                 * len(release) / n,
+                "income_known_90": exposed_share(release, qids, "income", confidence=0.9)
+                * len(release) / n,
+                "high_income_known_75": identified_share(release, qids, "income", ">50K", 0.75)
+                * released_earners / earners,
+                "high_income_confidence": highest_confidence(release, qids, "income", ">50K"),
                 **scores,
             }
         )
@@ -103,12 +117,16 @@ def run_seed(seed: int) -> tuple:
         def range_attack(release, known, qids=qids):
             return range_linkage_attack(release, register, known, qids, n)["reid_rate"]
 
-        settings = [(k, 1) for k in (KS if name == "8 columns" else [5])] + [(5, 2)]
-        for k, level in settings:
-            model = Mondrian(qids, k, "income" if level > 1 else None, level).fit(people)
+        settings = [(k, 1, None) for k in (KS if name == "8 columns" else [5])]
+        settings.append((5, 2, None))
+        if name == "12 columns":
+            settings += [(5, 2, t) for t in TS] + [(5, 1, 0.5)]
+        for k, level, t in settings:
+            sensitive = "income" if level > 1 or t is not None else None
+            model = Mondrian(qids, k, sensitive, level, t).fit(people)
             release = model.release()
             record("mondrian", name, k, level, release, release,
-                   model.generalise(held_out), range_attack)
+                   model.generalise(held_out), range_attack, t)
             if name == "8 columns" and k == 5:
                 lost = record_loss(people, release, release.index)
                 loss[f"mondrian_L{level}"] = by_group(people, lost)
@@ -215,6 +233,51 @@ def plot(out: pd.DataFrame, path) -> None:
     plt.close(fig)
 
 
+def plot_t_closeness(out: pd.DataFrame, path) -> None:
+    ink, muted, grid = "#191919", "#666666", "#e5e5e5"
+    data = out[(out["method"] == "mondrian") & (out["protected"] == "12 columns")
+               & (out["L"] == 2)]
+    data = data.sort_values("t", ascending=False, na_position="first")
+    lines = [
+        ("high_income_confidence", "#f47230", "Highest confidence that someone earns >50K"),
+        ("boosting_accuracy", "#257de0", "Income model accuracy"),
+        ("income_known_90", "#00b894", "Incomes known at 90% confidence or more"),
+    ]
+    plt.rcParams["font.family"] = "DejaVu Sans"
+    fig, ax = plt.subplots(figsize=(9, 5.2), dpi=160, facecolor="#ffffff")
+    x = range(len(data))
+    # Labels go above the points, except where lines run close together.
+    below = {("high_income_confidence", 1), ("high_income_confidence", 4),
+             ("income_known_90", 2), ("income_known_90", 3)}
+    for col, colour, label in lines:
+        values = data[col].to_numpy() * 100
+        ax.plot(x, values, color=colour, lw=2, marker="o", ms=8, mec="#ffffff", mew=1.5,
+                label=label, clip_on=False, zorder=3)
+        for i, v in enumerate(values):
+            ax.annotate(f"{v:.0f}%", (i, v), xytext=(0, -17 if (col, i) in below else 9),
+                        textcoords="offset points", ha="center", color=ink, fontsize=9)
+    ax.axhline(data["baseline_accuracy"].iloc[0] * 100, color=muted, lw=1.2, ls="--",
+               label="Accuracy of always guessing \u226450K", zorder=2)
+    ax.set_xticks(x, ["no t" if pd.isna(t) else f"{t:g}" for t in data["t"]])
+    ax.set_xlabel("t (stricter to the right)", color=muted, fontsize=9)
+    ax.set_xlim(-0.3, len(data) - 0.7)
+    ax.set_ylim(0, 105)
+    ax.set_yticks(range(0, 101, 25), [f"{v}%" for v in range(0, 101, 25)])
+    ax.grid(axis="y", color=grid, lw=1)
+    ax.tick_params(length=0, colors=muted)
+    for spine in ax.spines.values():
+        spine.set_visible(False)
+    fig.text(0.03, 0.94, "A strict t hides incomes and takes the income model with it",
+             fontsize=13, weight="bold", color=ink)
+    fig.text(0.03, 0.89, "Mondrian, 12 columns protected at k = 5 with L = 2",
+             fontsize=10, color=muted)
+    fig.legend(loc="upper left", bbox_to_anchor=(0.02, 0.875), ncol=2, frameon=False,
+               fontsize=9.5, labelcolor=ink)
+    fig.subplots_adjust(left=0.08, right=0.97, top=0.74, bottom=0.11)
+    fig.savefig(path)
+    plt.close(fig)
+
+
 def main() -> None:
     with ProcessPoolExecutor() as pool:
         results = list(pool.map(run_seed, SEEDS))
@@ -225,7 +288,10 @@ def main() -> None:
     # Splits differ in difficulty, so compare each release with raw on its own split.
     raw = runs[runs["method"] == "raw"].set_index("seed")["boosting_auc"]
     runs["auc_drop"] = runs["seed"].map(raw) - runs["boosting_auc"]
-    grouped = runs.drop(columns="seed").groupby(["method", "protected", "k", "L"], sort=False)
+    # dropna=False keeps the rows where t is empty.
+    grouped = runs.drop(columns="seed").groupby(
+        ["method", "protected", "k", "L", "t"], sort=False, dropna=False
+    )
     out = grouped.mean()
     out["auc_drop_sd"] = grouped["auc_drop"].std()
     out = out.reset_index()
@@ -237,6 +303,7 @@ def main() -> None:
     loss.to_csv(results_dir / "loss_by_group.csv", float_format="%.4f")
     plot(out, ROOT / "docs" / "privacy_utility.png")
     plot_methods(loss, ROOT / "docs" / "methods.png")
+    plot_t_closeness(out, ROOT / "docs" / "t_closeness.png")
 
     with pd.option_context("display.width", 300, "display.max_columns", None):
         print(out.round(4).to_string(index=False), deleted.round(4), loss.round(4), sep="\n\n")

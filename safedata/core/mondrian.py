@@ -17,6 +17,7 @@ from pandas.api.types import is_numeric_dtype
 
 SEPARATOR = " | "
 MISSING = "Missing"
+TOLERANCE = 1e-9  # so rounding does not refuse a split that lands exactly on t
 
 # Splitting cuts an ordered list in two, so similar values should sit together.
 ORDER = {
@@ -48,6 +49,17 @@ ORDER = {
 }
 
 
+def distance_from_everyone(group: np.ndarray, everyone: np.ndarray) -> float:
+    """
+    Total variation distance between a group's sensitive values and everyone's.
+
+    group holds one value code per person; everyone holds the overall share of
+    each code. 0 means the same mix of values, 1 means nothing in common.
+    """
+    shares = np.bincount(group, minlength=len(everyone)) / len(group)
+    return float(0.5 * np.abs(shares - everyone).sum())
+
+
 class Mondrian:
     """
     Fit on the people to publish, then call release() for the anonymised table.
@@ -55,6 +67,10 @@ class Mondrian:
     With a sensitive column and L > 1, a split is also refused if either half
     would hold fewer than L distinct sensitive values, so the release is
     l-diverse without deleting anyone.
+
+    With t set, a split is also refused if the sensitive values in either half
+    are further than t from those of everyone fitted (t-closeness, treating all
+    values as equally different from each other).
     """
 
     def __init__(
@@ -63,17 +79,26 @@ class Mondrian:
         k: int,
         sensitive: Optional[str] = None,
         L: int = 1,
+        t: Optional[float] = None,
     ) -> None:
         self.qids = qids
         self.k = k
         self.sensitive = sensitive
         self.L = L
+        self.t = t
 
     def fit(self, df: pd.DataFrame) -> "Mondrian":
         if len(df) < self.k:
             raise ValueError(f"Cannot make {len(df)} records {self.k}-anonymous.")
         if self.sensitive and df[self.sensitive].nunique() < self.L:
             raise ValueError(f"'{self.sensitive}' has fewer than L={self.L} values.")
+        if self.t is not None:
+            if not self.sensitive:
+                raise ValueError("t-closeness needs a sensitive column.")
+            if not 0 <= self.t <= 1:
+                raise ValueError(f"t must be between 0 and 1, not {self.t}.")
+            if df[self.sensitive].isna().any():
+                raise ValueError(f"'{self.sensitive}' has missing values, so t cannot be used.")
 
         self._levels: Dict[str, List[str]] = {}
         for col in self.qids:
@@ -89,6 +114,8 @@ class Mondrian:
         self._sensitive = (
             pd.factorize(df[self.sensitive])[0] if self.sensitive else None
         )
+        if self.t is not None:
+            self._everyone = np.bincount(self._sensitive) / len(df)
         codes = self._encode(df)
         self._spread = [self._width(codes[:, j], j) or 1 for j in range(codes.shape[1])]
         self._cuts: List[Tuple] = []  # (column, threshold, left, right) or (group,)
@@ -143,13 +170,19 @@ class Mondrian:
         for i in np.argsort(-smaller, kind="stable"):
             if smaller[i] < self.k:
                 return None
-            if self._sensitive is None or self._diverse(values <= points[i], idx):
+            if self._sensitive is None or self._allowed(values <= points[i], idx):
                 return points[i]
         return None
 
-    def _diverse(self, low: np.ndarray, idx: np.ndarray) -> bool:
+    def _allowed(self, low: np.ndarray, idx: np.ndarray) -> bool:
+        """Whether both halves of a split are l-diverse and, if t is set, t-close."""
         s = self._sensitive[idx]
-        return all(len(np.unique(p[p >= 0])) >= self.L for p in (s[low], s[~low]))
+        halves = (s[low], s[~low])
+        if any(len(np.unique(p[p >= 0])) < self.L for p in halves):
+            return False
+        return self.t is None or all(
+            distance_from_everyone(p, self._everyone) <= self.t + TOLERANCE for p in halves
+        )
 
     def _split(self, codes: np.ndarray, everyone: np.ndarray) -> None:
         self._cuts.append(())
