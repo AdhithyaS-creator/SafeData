@@ -8,9 +8,16 @@ from safedata.attacks.inference import (
     highest_confidence,
     identified_share,
 )
-from safedata.attacks.linkage import linkage_attack, split_population
+from safedata.attacks.linkage import (
+    linkage_attack,
+    match_counts,
+    matching_records,
+    singled_out_share,
+    split_population,
+)
 from safedata.core.kanon import enforce_k_anonymity, generalise
 from safedata.core.ldiversity import enforce_l_diversity
+from safedata.core.mondrian import Mondrian
 
 
 def test_linkage_by_hand():
@@ -32,6 +39,77 @@ def test_linkage_skips_missing_values():
     out = linkage_attack(register, register, ["zone"], n_published=2)
     assert out["singled_out"] == 1
     assert out["reid_rate"] == pytest.approx(0.5)
+
+
+def test_same_attacker_by_hand():
+    known, ranged = ["age", "job", "zone"], ["age", "job"]
+    register = pd.DataFrame(
+        {
+            "age": [25, 30, 41, 30, 60],
+            "job": ["cook", "cook", None, "cook", "nurse"],
+            "zone": ["a", "a", None, "b", "a"],
+        }
+    )
+    # Person 4 was deleted. The first two groups overlap on ages 28-32.
+    release = pd.DataFrame(
+        {
+            "age": ["20-32", "28-35", "41", "28-35"],
+            "job": ["cook", "clerk | cook", "Missing | nurse", "clerk | cook"],
+            "zone": ["a", "a", None, "b"],
+        }
+    )
+    # 0 fits only the first record, but 1 fits the first two. 2 matches on two
+    # missing values. 3 is told apart from 1 by the unprotected zone alone.
+    assert match_counts(release, register, known, ranged).tolist() == [1, 2, 1, 1, 0]
+    assert singled_out_share(release, register, known, ranged) == pytest.approx(3 / 5)
+    for person, records in enumerate([[0], [0, 1], [2], [3], []]):
+        found = matching_records(release, register.loc[person], known, ranged)
+        assert found.index.tolist() == records
+
+
+def could_be(exact, published) -> bool:
+    """A second, separate version of the rule, for the brute-force check."""
+    if pd.isna(exact):
+        return pd.isna(published) or "Missing" in str(published).split(" | ")
+    if pd.isna(published):
+        return False
+    if isinstance(exact, str) or not isinstance(published, str):
+        return str(exact) in str(published).split(" | ")
+    ends = [int(x) for x in published.split("-")]
+    return ends[0] <= exact <= ends[-1]
+
+
+@pytest.mark.parametrize("method", ["mondrian", "deletion"])
+@pytest.mark.parametrize("protected", ["four", "all"])
+def test_same_attacker_agrees_with_brute_force(adult, policy_qids, method, protected):
+    people = adult.sample(1500, random_state=1)
+    known = [c for c in adult.columns if c != "income"]
+    qids = policy_qids if protected == "four" else list(adult.columns)
+    if method == "mondrian":
+        release, register = Mondrian(qids, 5).fit(people).release(), people
+        ranged = [c for c in known if c in qids]
+    else:
+        release, register, ranged = enforce_k_anonymity(people, qids, 2), generalise(people), []
+    records = release[known].to_dict("records")
+    counts = match_counts(release, register, known, ranged)
+    missing = register.index[register["workclass"].isna()][:5].tolist()
+    for person in register.index[:25].tolist() + missing:
+        row = register.loc[person]
+        expected = sum(all(could_be(row[c], rec[c]) for c in known) for rec in records)
+        assert counts[person] == expected
+        assert len(matching_records(release, row, known, ranged)) == expected
+
+
+def test_protecting_income_too_gives_it_away(adult):
+    """The README figure: incomes that are certain when every column is protected."""
+    known = [c for c in adult.columns if c != "income"]
+    release = Mondrian(list(adult.columns), 5).fit(adult).release()
+    total = match_counts(release, adult, known, known)
+    certain = sum(
+        match_counts(release[release["income"] == value], adult, known, known) == total
+        for value in ("<=50K", ">50K")
+    )
+    assert certain.mean() == pytest.approx(0.6826, abs=5e-5)
 
 
 def test_split_needs_unique_people():
