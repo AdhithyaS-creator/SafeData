@@ -1,81 +1,93 @@
 # SPEC
 
-## Why
+Redesign the SafeData dashboard so results are easy to find and understand.
+This changes the UI only: no anonymisation, attack or metric result may change.
 
-With 12 QIDs, k=5 and L=2, no income is 100% certain, but about 56% of people's
-incomes can be stated with >=90% confidence, and about 42% of >50K earners can
-be identified as such with >=75% confidence. Distinct l-diversity does not stop
-this.
+## 1. Fix these problems
 
-## 1. Mondrian
+- Run Analysis appears to do nothing, because results open in the second tab.
+- Clicking Download CSV or changing any sidebar control wipes the results.
+- The table heading ">50K earners identified at >=75%" loses its ">" because it
+  is read as markdown. Use "High earners (over $50K)" wording everywhere.
+- The method comparison is at the bottom of a very long page.
 
-- Add an optional parameter t (default None, so current output is unchanged).
-- Refuse a split if, in either half, the total variation distance between the
-  half's sensitive distribution and that of everyone passed to fit() exceeds t.
-  This is t-closeness with equal ground distance (categorical).
-- It must work with or without L > 1.
-- Raise ValueError if t is set without a sensitive column, if t is outside
-  [0, 1], or if the sensitive column has missing values while t is set.
+## 2. Behaviour
 
-## 2. Measurement
+- Keep the settings of the last run in session state and draw results from
+  those, so results survive a download or a sidebar change.
+- If the sidebar no longer matches the last run, keep the old results and show
+  "Settings changed. Run again to update." The CSV must always match the
+  results on screen.
+- Cache slow work so redrawing the page does not recompute it.
+- Before the first run, show a short explanation of what to do.
 
-- Add to attacks/inference.py, each returning 0.0 for an empty release:
-  a) of the people whose true value is V, the share in a group where at least a
-     given fraction has V. Groups count everyone in them.
-  b) the highest fraction of V in any group.
-- In run_utility.py add three columns for every release:
-  - income known at >=90% confidence, divided by everyone before deletion
-  - >50K earners identified at >=75%, divided by all >50K earners before
-    deletion
-  - highest confidence that someone earns >50K, from (b)
+## 3. Sidebar
 
-  Deleted people count as safe in the first two.
-- Add Mondrian runs with 12 columns, k=5, L=2 and t = 0.5, 0.4, 0.3, 0.2, 0.13,
-  plus one with t = 0.5 and L=1.
-- Add a t column to utility.csv. Use dropna=False in the groupby, or rows where
-  t is empty will disappear.
-- Add one chart, docs/t_closeness.png, in the existing chart style, for the L=2
-  runs including no t: highest >50K confidence, income known at >=90%, and
-  model accuracy against t, with the guessing baseline.
+- Group the controls: columns to protect, method, protection level.
+- Use plain names instead of Mode A to D: "Basic (4 columns)", "All except
+  income", "Every column (stress test)", "Custom".
+- Add short help text for k, l-diversity and t-closeness.
+- Show the t slider only when t-closeness is on, and offer t only for Mondrian.
+- Make Run Analysis the primary button. Keep today's default settings.
 
-## 3. Dashboard
+## 4. Results, in this order
 
-- Add an optional t-closeness checkbox and slider (0.05 to 0.75, default 0.5),
-  for Mondrian only. Disable it when income is a QID, as l-diversity already is.
-- Pass the sensitive column to Mondrian when either l-diversity or t is on. It
-  is currently passed only for l-diversity.
-- If t is on and l-diversity is off, show a warning that some incomes may still
-  be fully certain.
-- Add all three measures to the method comparison table, and make clear that t
-  applies to the Mondrian row only.
+a) One line with the settings used, and any warnings.
 
-## 4. Tests
+b) Headline figures for the chosen release: unique people before and after,
+   records deleted, information lost, and highest confidence that someone earns
+   over $50K. Leave out income figures when income is a protected column.
 
-- By hand: ages 20-29, sensitive values x x x x y x y y y y, k=5, L=2. Without t
-  the groups are 20-24 and 25-29. With t=0.2 there is one group, 20-29.
-- On Adult, every group's distance is <= t (small float tolerance).
-- t=None gives exactly the same release as before.
-- Both new measures by hand, each ValueError, and the dashboard with t on, both
-  with and without l-diversity.
+c) Method comparison: one simple chart of the percentage measures for both
+   methods, then a table with measures as rows and methods as columns.
 
-## 5. README
+d) The columns that were not protected, with a note that they are released
+   unchanged and an attacker may know them.
 
-- Rerun scripts.run_utility (expect more than 12 minutes) and take every number
-  from the new CSV, not from this spec.
-- Correct the "Mondrian makes it practical to protect every column" bullet: say
-  how much can still be inferred at L=2.
-- Add a short t-closeness section covering:
-  - the trade-off: a loose t is cheap, a strict t destroys the income model
-  - why: income is both the sensitive column and the model's target
-  - t caps confidence at the overall share plus t, so "0% identified at >=75%"
-    is automatic once t is about 0.5, and is not proof of safety
-  - why L=2 is still needed at a loose t
-  - most people known at >=90% are <=50K, which guessing gets right 76% of the
-    time anyway
-- Update Features and Roadmap. Entropy l-diversity stays on the roadmap.
+e) Preview and Download CSV.
+
+f) Collapsed details: group sizes, the generalisation-only step, TV distance,
+   mean and std error, and the l-diversity report as a table instead of JSON.
+
+- Move the dataset profile and QID analysis to a separate "Dataset" view, so
+  results are visible straight after a run.
+- Never call a release "safe" or "anonymous", and do not use green ticks. Keep
+  the current l-diversity and t-closeness warnings.
+
+## 5. Look
+
+- Clean and professional, with a short title: "SafeData", and one line under it.
+- Add a theme in .streamlit/config.toml. .gitignore excludes all of .streamlit/,
+  so change it to ignore only .streamlit/secrets.toml.
+- Use the chart colours from scripts/run_attacks.py (#257de0, #f47230, #00b894).
+- Thousands separators, and percentages to one decimal place, except show
+  "<0.1%" for small non-zero values so they never look like zero.
+- Use Streamlit's own components and theming. No custom CSS or HTML.
+- Readable at laptop width and in both light and dark mode.
+
+## 6. Tests
+
+- Give widgets keys and find them by key instead of by position.
+- Keep every behaviour the current dashboard tests cover.
+- Add tests: results survive a sidebar change, the changed-settings notice
+  appears, the CSV matches the last run rather than the current sidebar, and
+  income figures are hidden when income is protected.
+- Regression check, with All except income, Mondrian, k=5, L=2, t=0.5:
+  - Mondrian: 0% deleted, 15.84% information lost, 2,860 groups, 51.21% known at
+    >=90%, 73.92% highest confidence
+  - Deletion: 84.89% deleted, 85.04% information lost, 579 groups, 1.34% known at
+    >=90%, 95.65% highest confidence
+
+  Check the underlying values, not the rounded text.
+
+## 7. README
+
+- Update the dashboard description and the QID mode names.
+- Retake docs/dashboard.png and docs/risk_utility.png if you can take browser
+  screenshots. If not, leave them and tell me which settings to use.
 
 ## Constraints
 
-Keep the existing code style, plain English and UK spelling. Add no
-dependencies. Leave CSV upload, row shuffling and differential privacy out of
-this PR.
+Plain English and UK spelling. No new dependencies. If you use a newer Streamlit
+feature, raise the minimum version in requirements.txt to match. Leave CSV
+upload, entropy l-diversity and differential privacy out of this PR.

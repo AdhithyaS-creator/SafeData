@@ -1,0 +1,24 @@
+# Chart colours match scripts/run_attacks.py. In light mode the primary blue is a
+# darker shade, so white button text is easy to read.
+[theme]
+chartCategoricalColors = ["#257de0", "#f47230", "#00b894"]
+baseRadius = "0.5rem"
+metricValueFontSize = "1.75rem"
+headingFontSizes = ["2.25rem", "1.75rem", "1.5rem", "1.25rem", "1.125rem", "1rem"]
+paddingTop = "0.5rem"
+
+[theme.light]
+primaryColor = "#1f6fcb"
+backgroundColor = "#ffffff"
+secondaryBackgroundColor = "#f3f5f8"
+textColor = "#191919"
+linkColor = "#1f6fcb"
+borderColor = "#d9dee5"
+
+[theme.dark]
+primaryColor = "#257de0"  # also used for text, so it must stand out on the dark page
+backgroundColor = "#12161c"
+secondaryBackgroundColor = "#1c222b"
+textColor = "#e8eaed"
+linkColor = "#7db3f2"
+borderColor = "#363e4a"
