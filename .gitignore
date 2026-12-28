@@ -19,7 +19,7 @@ eggs/
 .ipynb_checkpoints/
 
 # Streamlit
-.streamlit/
+.streamlit/secrets.toml
 
 # VSCode / IDE
 .vscode/

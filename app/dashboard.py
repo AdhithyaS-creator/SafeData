@@ -1,6 +1,17 @@
+"""
+SafeData dashboard.
+
+    streamlit run app/dashboard.py
+
+The settings of the last run are kept in session state, and everything in the
+results, including the CSV, is drawn from those rather than from the sidebar.
+Slow steps are cached by their settings, so redrawing the page is quick.
+"""
+
 from pathlib import Path
-from typing import Optional
+from typing import Dict, List, NamedTuple, Optional, Tuple
 import sys
+
 import pandas as pd
 import streamlit as st
 
@@ -9,431 +20,533 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.append(str(ROOT))
 
-from safedata.core.profiler import DataProfiler
-from safedata.core.risk import RiskAssessor
-from safedata.core.kanon import enforce_k_anonymity, generalise
-from safedata.core.mondrian import Mondrian
 from safedata.attacks.inference import exposed_share, highest_confidence, identified_share
-from safedata.core.utility import (
-    information_loss,
-    suppression_rate,
-    categorical_tv_distance,
-    numeric_mean_std_error,
-)
-from safedata.core.qid_selector import analyse_qid_candidates
+from safedata.core.kanon import enforce_k_anonymity, generalise
 from safedata.core.ldiversity import enforce_l_diversity
+from safedata.core.mondrian import Mondrian
+from safedata.core.profiler import DataProfiler
+from safedata.core.qid_selector import analyse_qid_candidates
+from safedata.core.risk import RiskAssessor
+from safedata.core.utility import (
+    categorical_tv_distance,
+    information_loss,
+    numeric_mean_std_error,
+    suppression_rate,
+)
 
-SUPPRESSION = "Fixed bins + deletion"
+DELETION = "Fixed bins + deletion"
 MONDRIAN = "Mondrian (adaptive ranges)"
+SHORT = {DELETION: "Deletion", MONDRIAN: "Mondrian"}
+
+BASIC = "Basic (4 columns)"
+NOT_INCOME = "All except income"
+EVERY = "Every column (stress test)"
+CUSTOM = "Custom"
+
+RESULTS, DATASET = "Results", "Dataset"
+
+BASIC_COLUMNS = ["age", "sex", "education", "native-country"]
 SENSITIVE = "income"
 HIGH_INCOME = ">50K"
+L = 2
+
+# Shares between 0 and 1, in the order they are shown.
+MEASURES = {
+    "deleted": "Records deleted",
+    "lost": "Information lost",
+    "certain": "Incomes known for certain",
+    "known": "Incomes known at 90% confidence or more",
+    "identified": "High earners (over $50K) identified at 75% confidence or more",
+    "confidence": "Highest confidence that someone is a high earner (over $50K)",
+}
+
+
+class Settings(NamedTuple):
+    # A tuple rather than a dataclass: Streamlit redefines this class on every
+    # rerun, and dataclasses of different classes never compare equal.
+    method: str
+    columns: Tuple[str, ...]
+    k: int
+    l_diversity: bool
+    t: Optional[float]
 
 
 def pct(x: float) -> str:
-    return f"{x * 100:.2f}%"
+    """One decimal place, without rounding a small value to 0% or a large one to 100%."""
+    if 1e-9 < x < 0.001:
+        return "<0.1%"
+    if 0.999 < x < 1 - 1e-9:
+        return ">99.9%"
+    return f"{x * 100:.1f}%"
+
+
+# ------------------------------------------
+# DATA AND CACHED WORK
+# ------------------------------------------
+@st.cache_data
+def load_data() -> pd.DataFrame:
+    return pd.read_csv(ROOT / "data" / "adult.csv")
 
 
 @st.cache_data
-def load_data() -> pd.DataFrame:
-    data_path = ROOT / "data" / "adult.csv"
-    return pd.read_csv(data_path)
+def dataset_profile() -> dict:
+    return DataProfiler(load_data()).summary_dict()
 
 
-# ------------------------------------------
-# SECTION: DATASET PROFILE
-# ------------------------------------------
-def show_profile(df: pd.DataFrame) -> dict:
-    profiler = DataProfiler(df)
-    summary = profiler.summary_dict()
-
-    st.subheader("Dataset Profile")
-
-    c1, c2, c3 = st.columns(3)
-    c1.metric("Rows", summary["rows"])
-    c2.metric("Columns", summary["cols"])
-    c3.metric("File", "adult.csv")
-
-    with st.expander("Missing values per column"):
-        st.dataframe(
-            pd.DataFrame.from_dict(
-                summary["missing"], orient="index", columns=["missing"]
-            )
-        )
-
-    with st.expander("Unique values per column"):
-        st.dataframe(
-            pd.DataFrame.from_dict(
-                summary["unique"], orient="index", columns=["nunique"]
-            )
-        )
-
-    st.markdown("Suggested QIDs (statistical candidates inferred from uniqueness):")
-    st.code(summary["suggested_qids"])
-
-    return summary
-
-
-# ------------------------------------------
-# SECTION: QID CANDIDATE ANALYSIS
-# ------------------------------------------
-def show_qid_analysis(df: pd.DataFrame, suggested_qids):
-    st.subheader("QID Candidate Analysis")
-
-    st.caption(
-        "Columns are grouped based on re-identification potential and data quality. "
-        "This is a data-driven recommendation — final QIDs are policy-driven."
-    )
-
-    qid_analysis = analyse_qid_candidates(df, suggested_qids)
-
-    strong = qid_analysis["strong_candidates"]
-    weak = qid_analysis["weak_candidates"]
-    avoid = qid_analysis["avoid_as_qid"]
-
-    st.markdown("Strong candidates (high uniqueness & low missingness):")
-    if strong:
-        st.dataframe(pd.DataFrame(strong))
-    else:
-        st.info("No strong candidates detected.")
-
-    st.markdown("Weak / optional candidates:")
-    if weak:
-        st.dataframe(pd.DataFrame(weak))
-    else:
-        st.info("No weak candidates detected.")
-
-    st.markdown("Columns to avoid as QIDs:")
-    if avoid:
-        st.dataframe(pd.DataFrame(avoid))
-    else:
-        st.info("No avoid-as-QID columns detected.")
-
-    return qid_analysis
-
-
-# ------------------------------------------
-# CORE PIPELINE RUNNER
-# ------------------------------------------
-def show_risk(risk: dict) -> None:
-    c1, c2, c3 = st.columns(3)
-    c1.metric("Records", risk["records"])
-    c2.metric("Equivalence Classes", risk["num_equivalence_classes"])
-    c3.metric("Uniqueness", pct(risk["uniqueness_ratio"]))
-
-    c4, c5, c6 = st.columns(3)
-    c4.metric("Avg Class Size", f"{risk['avg_equiv_class_size']:.2f}")
-    c5.metric("Min Class Size", risk["min_equiv_class_size"])
-    c6.metric("Max Class Size", risk["max_equiv_class_size"])
-
-
-@st.cache_data(show_spinner="Running Mondrian...")
-def mondrian_release(
-    df, qids, k_value: int, enable_ldiv: bool, t: Optional[float] = None
+@st.cache_data(show_spinner="Building the release...", max_entries=20)
+def build_release(
+    method: str, columns: Tuple[str, ...], k: int, l_diversity: bool, t: Optional[float]
 ) -> pd.DataFrame:
-    sensitive = SENSITIVE if enable_ldiv or t is not None else None
-    return Mondrian(qids, k_value, sensitive, 2 if enable_ldiv else 1, t).fit(df).release()
-
-
-def income_measures(df, release, qids) -> dict:
-    """What an attacker learns about income. Deleted people count as safe."""
-    kept = len(release) / len(df)
-    kept_earners = (release[SENSITIVE] == HIGH_INCOME).sum() / (df[SENSITIVE] == HIGH_INCOME).sum()
-    known = exposed_share(release, qids, SENSITIVE, confidence=0.9)
-    identified = identified_share(release, qids, SENSITIVE, HIGH_INCOME, 0.75)
-    return {
-        "People whose income is revealed": pct(exposed_share(release, qids, SENSITIVE) * kept),
-        "Income known at ≥90% confidence": pct(known * kept),
-        ">50K earners identified at ≥75%": pct(identified * kept_earners),
-        "Highest confidence of >50K": pct(
-            highest_confidence(release, qids, SENSITIVE, HIGH_INCOME)
-        ),
-    }
-
-
-def show_comparison(
-    df, qids, k_value: int, enable_ldiv: bool, t: Optional[float] = None
-) -> None:
-    """Both methods on the same data and settings."""
-    deleted = enforce_k_anonymity(df, qids=qids, k=k_value)
-    if enable_ldiv:
-        deleted, _ = enforce_l_diversity(deleted, qids, SENSITIVE, L=2)
-    ranges = mondrian_release(df, qids, k_value, enable_ldiv, t)
-
-    # enforce_k_anonymity leaves data alone if it is already k-anonymous.
-    already = RiskAssessor(df, qids).equivalence_class_sizes().min() >= k_value
-    fixed = df if already else generalise(df)
-
-    rows = []
-    for name, release, general in [
-        (SUPPRESSION, deleted, fixed),
-        (MONDRIAN, ranges, ranges),
-    ]:
-        row = {"Method": name}
-        if t is not None:
-            row["t-closeness"] = f"t = {t:g}" if name == MONDRIAN else "not applied"
-        row |= {
-            "Records deleted": pct(suppression_rate(df, release)),
-            "Information lost": pct(information_loss(df, general, release.index)),
-            "Groups": RiskAssessor(release, qids).risk_report()["num_equivalence_classes"],
-        }
-        if SENSITIVE not in qids:
-            row |= income_measures(df, release, qids)
-        rows.append(row)
-
-    with st.container(border=True):
-        st.markdown(f"### Method Comparison (k = {k_value}, L = {2 if enable_ldiv else 1})")
-        st.table(pd.DataFrame(rows).set_index("Method"))
-        if t is not None:
-            st.caption(f"t = {t:g} applies to the Mondrian row only.")
-        st.caption(
-            "Mondrian keeps more detail, so columns you do not select as QIDs matter more. "
-            "Select every column an attacker could know, and turn on l-diversity."
-        )
-
-
-def run_mondrian(
-    df, qids, k_value: int, enable_ldiv: bool, t: Optional[float] = None
-) -> pd.DataFrame:
-    release = mondrian_release(df, qids, k_value, enable_ldiv, t)
-    label = f"k = {k_value}" + (", L = 2" if enable_ldiv else "")
-    label += f", t = {t:g}" if t is not None else ""
-    with st.container(border=True):
-        st.markdown(f"### Mondrian (Final Released Dataset) — {label}")
-        show_risk(RiskAssessor(release, qids).risk_report())
-        c1, c2 = st.columns(2)
-        c1.metric("Records Deleted", pct(suppression_rate(df, release)))
-        c2.metric("Information Lost", pct(information_loss(df, release, release.index)))
-        st.markdown("Preview of Final Anonymised Data")
-        st.dataframe(release.head(50))
+    """The table to publish. t is ignored by the deletion method."""
+    df, qids = load_data(), list(columns)
+    if method == MONDRIAN:
+        sensitive = SENSITIVE if l_diversity or t is not None else None
+        return Mondrian(qids, k, sensitive, L if l_diversity else 1, t).fit(df).release()
+    release = enforce_k_anonymity(df, qids=qids, k=k)
+    if l_diversity:
+        release, _ = enforce_l_diversity(release, qids, SENSITIVE, L=L)
     return release
 
 
-def run_pipeline(
-    df,
-    qids,
-    k_value: int,
-    enable_ldiv: bool,
-    method: str = SUPPRESSION,
-    t: Optional[float] = None,
-):
-    st.subheader("Risk–Utility Analysis")
+@st.cache_data(show_spinner="Measuring the release...", max_entries=20)
+def measure_release(
+    method: str, columns: Tuple[str, ...], k: int, l_diversity: bool, t: Optional[float]
+) -> Dict[str, dict]:
+    """Group sizes, and the shares in MEASURES. Deleted people count as safe."""
+    df, qids = load_data(), list(columns)
+    release = build_release(method, columns, k, l_diversity, t)
+    general = release
+    if method == DELETION:
+        # enforce_k_anonymity leaves data alone if it is already k-anonymous.
+        already = RiskAssessor(df, qids).equivalence_class_sizes().min() >= k
+        general = df if already else generalise(df)
 
-    if not qids:
-        st.error("No QIDs selected.")
-        return None
+    shares = {
+        "deleted": suppression_rate(df, release),
+        "lost": information_loss(df, general, release.index),
+    }
+    if SENSITIVE not in qids:
+        kept = len(release) / len(df)
+        earners = (df[SENSITIVE] == HIGH_INCOME).sum()
+        kept_earners = (release[SENSITIVE] == HIGH_INCOME).sum() / earners
+        known = exposed_share(release, qids, SENSITIVE, confidence=0.9)
+        identified = identified_share(release, qids, SENSITIVE, HIGH_INCOME, 0.75)
+        shares["certain"] = exposed_share(release, qids, SENSITIVE) * kept
+        shares["known"] = known * kept
+        shares["identified"] = identified * kept_earners
+        shares["confidence"] = highest_confidence(release, qids, SENSITIVE, HIGH_INCOME)
+    return {"risk": RiskAssessor(release, qids).risk_report(), "shares": shares}
 
-    st.markdown(f"**Active QIDs:** `{qids}`")
-    st.markdown(f"**k-anonymity parameter:** `{k_value}`")
 
-    if enable_ldiv and SENSITIVE in qids:
-        st.warning("`income` is one of the QIDs, so l-diversity on income does not apply.")
-        enable_ldiv = False
+@st.cache_data(max_entries=20)
+def original_risk(columns: Tuple[str, ...]) -> dict:
+    return RiskAssessor(load_data(), list(columns)).risk_report()
 
-    if t is not None and SENSITIVE in qids:
-        st.warning("`income` is one of the QIDs, so t-closeness on income does not apply.")
+
+@st.cache_data(show_spinner="Preparing the CSV...", max_entries=5)
+def release_csv(
+    method: str, columns: Tuple[str, ...], k: int, l_diversity: bool, t: Optional[float]
+) -> bytes:
+    release = build_release(method, columns, k, l_diversity, t)
+    return release.to_csv(index=False).encode("utf-8")
+
+
+@st.cache_data(max_entries=20)
+def deletion_steps(columns: Tuple[str, ...], k: int, l_diversity: bool) -> dict:
+    """The deletion method step by step: ranges only, then small groups deleted."""
+    df, qids = load_data(), list(columns)
+    ranges = enforce_k_anonymity(df, qids=qids, k=k, suppress=False)
+    deleted = enforce_k_anonymity(df, qids=qids, k=k)
+    steps = {"Ranges only": ranges, "Small groups deleted": deleted}
+    changes = {}
+    for name, step in steps.items():
+        errors = numeric_mean_std_error(df, step, "hours-per-week")
+        changes[name] = {
+            f"TV distance: {col}": categorical_tv_distance(df, step, col)
+            for col in ["education", "native-country", "income"]
+        } | {
+            "Error in mean hours per week": errors["mean_rel_error"],
+            "Error in spread (standard deviation) of hours per week": errors["std_rel_error"],
+        }
+    return {
+        "risk": {name: RiskAssessor(step, qids).risk_report() for name, step in steps.items()},
+        "changes": changes,
+        "l_diversity": enforce_l_diversity(deleted, qids, SENSITIVE, L=L)[1]
+        if l_diversity
+        else None,
+    }
+
+
+# ------------------------------------------
+# SIDEBAR
+# ------------------------------------------
+def show_sidebar(all_columns: List[str], suggested: List[str]) -> Tuple[Settings, bool]:
+    """Draw the controls. Returns the chosen settings and whether Run was clicked."""
+    with st.sidebar:
+        st.subheader("Columns to protect")
+        choice = st.radio(
+            "Columns to protect",
+            [BASIC, NOT_INCOME, EVERY, CUSTOM],
+            key="columns_mode",
+            label_visibility="collapsed",
+        )
+        columns = {
+            BASIC: BASIC_COLUMNS,
+            NOT_INCOME: [c for c in all_columns if c != SENSITIVE],
+            EVERY: suggested,
+        }.get(choice)
+        if columns is None:
+            columns = st.multiselect(
+                "Choose columns",
+                all_columns,
+                default=BASIC_COLUMNS,
+                key="custom_columns",
+                persist_state="page",
+            )
+
+        st.subheader("Method")
+        method = st.radio(
+            "Method", [DELETION, MONDRIAN], key="method", label_visibility="collapsed"
+        )
+
+        st.subheader("Protection level")
+        k = st.slider(
+            "k (smallest group size)", 2, 20, 5, key="k",
+            help="Everyone shares their protected values with at least k - 1 other people. "
+            "A higher k hides people in larger groups but loses more detail.",
+        )
+        l_diversity = st.checkbox(
+            "l-diversity (L = 2)", key="l_diversity",
+            help="Every group must contain both income values, so nobody's income is "
+            "certain from their group. It can still be very likely.",
+        )
         t = None
+        if method == MONDRIAN:  # only Mondrian can apply t
+            if st.checkbox(
+                "t-closeness", key="t_closeness", persist_state="page",
+                help="Keeps each group's mix of incomes close to everyone's, which limits "
+                "how confidently an income can be guessed.",
+            ):
+                t = st.slider(
+                    "t (lower is stricter)", 0.05, 0.75, 0.5, step=0.05,
+                    key="t", persist_state="page",
+                )
 
-    if t is not None and not enable_ldiv:
+        clicked = st.button("Run Analysis", type="primary", width="stretch", key="run")
+    return Settings(method, tuple(columns), k, l_diversity, t), clicked
+
+
+# ------------------------------------------
+# RESULTS
+# ------------------------------------------
+def describe(settings: Settings) -> str:
+    n = len(settings.columns)
+    parts = [
+        f"**{settings.method}**",
+        f"{n} protected column{'s' if n != 1 else ''}",
+        f"k = {settings.k}",
+        f"L = {L}" if settings.l_diversity else "no l-diversity",
+    ]
+    if settings.t is not None:
+        parts.append(f"t = {settings.t:g}")
+    return " · ".join(parts)
+
+
+def show_warnings(settings: Settings) -> Settings:
+    """Explain settings that cannot apply, and return the ones that were used."""
+    if SENSITIVE in settings.columns:
+        for name, on in [
+            ("l-diversity", settings.l_diversity),
+            ("t-closeness", settings.t is not None),
+        ]:
+            if on:
+                st.warning(f"`income` is a protected column, so {name} on income does not apply.")
+        return settings._replace(l_diversity=False, t=None)
+    if settings.t is not None and not settings.l_diversity:
         st.warning(
             "t-closeness is on without l-diversity, so some incomes may still be fully certain."
         )
+    return settings
 
-    # ---------- 1) RAW RISK ----------
-    assessor_raw = RiskAssessor(df, qids)
-    risk_raw = assessor_raw.risk_report()
 
-    with st.container(border=True):
-        st.markdown("### Raw Data — Baseline Re-identification Risk")
+def show_headlines(settings: Settings, measured: dict) -> None:
+    before = original_risk(settings.columns)["uniqueness_ratio"]
+    shares = measured["shares"]
+    with st.container(horizontal=True, key="headlines"):
+        st.metric(
+            "Unique before", pct(before), border=True,
+            help="People whose combination of protected values nobody else has, "
+            "in the original data.",
+        )
+        st.metric(
+            "Unique after", pct(measured["risk"]["uniqueness_ratio"]), border=True,
+            help="The same count in the release. k-anonymity always brings this to zero, "
+            "so it says nothing about columns that were not protected.",
+        )
+        st.metric("Records deleted", pct(shares["deleted"]), border=True)
+        st.metric(
+            "Information lost", pct(shares["lost"]), border=True,
+            help="From 0% (published exactly) to 100% (nothing left), averaged over all "
+            "columns. Deleted records count as fully lost.",
+        )
+        if "confidence" in shares:
+            st.metric(
+                "Highest confidence, over $50K", pct(shares["confidence"]), border=True,
+                help="The most certain an attacker can be, from the protected columns, that "
+                "any one person is a high earner.",
+            )
+    st.caption("Unique people are counted on the protected columns only.")
 
-        show_risk(risk_raw)
 
-        st.caption("Baseline risk prior to anonymisation.")
+def show_comparison(settings: Settings) -> None:
+    """Both methods on the same data and settings."""
+    st.subheader("Method comparison")
+    measured = {
+        DELETION: measure_release(*settings._replace(method=DELETION, t=None)),
+        MONDRIAN: measure_release(*settings._replace(method=MONDRIAN)),
+    }
+    shares = {SHORT[m]: result["shares"] for m, result in measured.items()}
+    names = [name for key, name in MEASURES.items() if key in shares["Deletion"]]
+    chart = pd.DataFrame({"Measure": names})
+    for method, values in shares.items():
+        chart[method] = list(values.values())
+        chart[f"{method} (rounded)"] = [pct(v) for v in values.values()]
 
-    if method == MONDRIAN:
-        release = run_mondrian(df, qids, k_value, enable_ldiv, t)
-        show_comparison(df, qids, k_value, enable_ldiv, t)
-        return release
-
-    # ---------- 2) K-ANON (GENERALISATION ONLY) ----------
-    df_k_gen = enforce_k_anonymity(df, qids=qids, k=k_value, suppress=False)
-    assessor_gen = RiskAssessor(df_k_gen, qids)
-    risk_gen = assessor_gen.risk_report()
-
-    suppr_gen = suppression_rate(df, df_k_gen)
-
-    tv_gen_rows = [
+    st.echarts_chart(
         {
-            "column": col,
-            "tv_distance (%)": categorical_tv_distance(df, df_k_gen, col) * 100,
-        }
-        for col in ["education", "native-country", "income"]
-        if col in df.columns
-    ]
+            "legend": {"top": 0, "left": 0},
+            "grid": {"left": 0, "right": 56, "top": 36, "bottom": 0, "containLabel": True},
+            "dataset": {"source": chart},
+            "xAxis": {"type": "value", "min": 0, "max": 1, "axisLabel": {"formatter": "percent"}},
+            "yAxis": {
+                "type": "category",
+                "inverse": True,
+                "axisLabel": {"width": 230, "overflow": "break"},
+            },
+            "series": [
+                {
+                    "type": "bar",
+                    "name": method,
+                    "encode": {"x": method, "y": "Measure"},
+                    "label": {
+                        "show": True,
+                        "position": "right",
+                        "formatter": f"{{@{method} (rounded)}}",
+                    },
+                }
+                for method in shares
+            ],
+        },
+        height=70 + 56 * len(names),
+        key="comparison_chart",
+        alt="Privacy and cost measures for deletion and Mondrian: "
+        + "; ".join(
+            f"{r['Measure']}, {r['Deletion (rounded)']} against {r['Mondrian (rounded)']}"
+            for r in chart.to_dict("records")
+        ),
+    )
 
-    num_err_gen = numeric_mean_std_error(df, df_k_gen, "hours-per-week")
+    table = chart[["Deletion (rounded)", "Mondrian (rounded)"]].set_axis(names)
+    table.columns = list(shares)
+    risks = [result["risk"] for result in measured.values()]
+    table.loc["Records released"] = [f"{r['records']:,}" for r in risks]
+    table.loc["Groups"] = [f"{r['num_equivalence_classes']:,}" for r in risks]
+    if settings.t is not None:
+        table.loc["t-closeness"] = ["not applied", f"t = {settings.t:g}"]
+    st.table(table, alt="The same measures as numbers, with one column per method")
+    if settings.t is not None:
+        st.caption(f"t = {settings.t:g} applies to Mondrian only.")
+    notes = ["Lower is better for every percentage."]
+    if "known" in shares["Deletion"]:
+        notes.append("Income measures assume the attacker knows only the protected columns.")
+    notes.append("Mondrian keeps more detail, so columns left unprotected matter more.")
+    st.caption(" ".join(notes))
 
-    with st.container(border=True):
-        st.markdown(f"### K-Anonymity — Generalisation Only (k = {k_value})")
 
-        show_risk(risk_gen)
+def show_unprotected(settings: Settings) -> None:
+    st.subheader("Columns not protected")
+    others = [c for c in load_data().columns if c not in settings.columns]
+    if not others:
+        st.markdown("None. Every column was protected.")
+        return
+    st.markdown(", ".join(f"`{c}`" for c in others))
+    st.caption(
+        "These are released unchanged. An attacker may know them and use them to "
+        "single people out or learn more about them."
+    )
 
-        st.markdown("**Utility vs Raw (after generalisation)**")
-        st.metric("Suppression", pct(suppr_gen))
 
-        with st.expander("Categorical TV Distance (Generalised vs Raw)"):
-            st.table(pd.DataFrame(tv_gen_rows))
+def show_release(settings: Settings) -> None:
+    st.subheader("Release")
+    release = build_release(*settings)
+    st.dataframe(
+        release.head(50), hide_index=True, height=300, key="preview",
+        alt="The first 50 records of the release",
+    )
+    st.caption(f"First 50 of {len(release):,} records.")
+    st.download_button(
+        "Download CSV",
+        release_csv(*settings),
+        "safedata_release.csv",
+        "text/csv",
+        icon=":material/download:",
+        on_click="ignore",
+        key="download",
+    )
 
-        c1, c2 = st.columns(2)
-        c1.metric("Mean Error (hours/week)", pct(num_err_gen["mean_rel_error"]))
-        c2.metric("Std Error (hours/week)", pct(num_err_gen["std_rel_error"]))
 
-    # ---------- 3) K-ANON + SUPPRESSION (FINAL) ----------
-    df_k_sup = enforce_k_anonymity(df, qids=qids, k=k_value, suppress=True)
-    assessor_sup = RiskAssessor(df_k_sup, qids)
-    risk_sup = assessor_sup.risk_report()
-
-    suppr_final_raw = suppression_rate(df, df_k_sup)
-    suppr_final_gen = suppression_rate(df_k_gen, df_k_sup)
-
-    tv_sup_rows = [
+def risk_table(risks: Dict[str, dict]) -> pd.DataFrame:
+    return pd.DataFrame(
         {
-            "column": col,
-            "tv_distance (%)": categorical_tv_distance(df, df_k_sup, col) * 100,
+            name: {
+                "Records": f"{r['records']:,}",
+                "Groups": f"{r['num_equivalence_classes']:,}",
+                "Smallest group": f"{r['min_equiv_class_size']:,}",
+                "Average group": f"{r['avg_equiv_class_size']:,.1f}",
+                "Largest group": f"{r['max_equiv_class_size']:,}",
+                "Unique people": pct(r["uniqueness_ratio"]),
+            }
+            for name, r in risks.items()
         }
-        for col in ["education", "native-country", "income"]
-        if col in df.columns
-    ]
+    )
 
-    num_err_sup = numeric_mean_std_error(df, df_k_sup, "hours-per-week")
 
-    with st.container(border=True):
-        st.markdown(f"### K-Anonymity + Suppression (Final Released Dataset) — k = {k_value}")
+def show_details(settings: Settings, measured: dict) -> None:
+    risks = {"Original": original_risk(settings.columns)}
+    steps = None
+    if settings.method == DELETION:
+        steps = deletion_steps(settings.columns, settings.k, settings.l_diversity)
+        risks |= steps["risk"]
+    if steps is None or settings.l_diversity:
+        risks["Release"] = measured["risk"]
 
-        show_risk(risk_sup)
+    with st.expander("Details", key="details"):
+        st.markdown("**Group sizes**")
+        st.table(risk_table(risks), alt="Group sizes in the original data and at each step")
+        st.caption("A group is everyone who shares the same values in the protected columns.")
+        if steps is None:
+            return
 
-        st.markdown("**Suppression Impact**")
-        c1, c2 = st.columns(2)
-        c1.metric("Suppression vs Raw", pct(suppr_final_raw))
-        c2.metric("Suppression vs Generalised", pct(suppr_final_gen))
-
-        with st.expander("Categorical TV Distance (Final vs Raw)"):
-            st.table(pd.DataFrame(tv_sup_rows))
-
-        c1, c2 = st.columns(2)
-        c1.metric("Mean Error (hours/week)", pct(num_err_sup["mean_rel_error"]))
-        c2.metric("Std Error (hours/week)", pct(num_err_sup["std_rel_error"]))
-
-        st.markdown("Preview of Final Anonymised Data")
-        st.dataframe(df_k_sup.head(50))
-
-    # ---------- 4) OPTIONAL L-DIVERSITY ----------
-    if enable_ldiv:
-        st.markdown("----")
-
-        with st.container(border=True):
-            st.markdown("### L-Diversity (Distinct) — Sensitive Attribute = income")
-
-            df_ldiv, l_report = enforce_l_diversity(
-                df_k_sup,
-                qids=qids,
-                sensitive_attr="income",
-                L=2,
-                suppress=True,
+        st.markdown("**Change from the original data**")
+        changes = pd.DataFrame(steps["changes"]).map(pct)
+        st.table(changes, alt="How far each step moves the data from the original")
+        st.caption(
+            "TV distance runs from 0% (same mix of values) to 100% (nothing in common). "
+            "Replacing countries with US or Non-US counts as a change. Measured before l-diversity."
+        )
+        report = steps["l_diversity"]
+        if report:
+            st.markdown("**l-diversity**")
+            rows = {
+                "Groups checked": f"{report['total_groups']:,}",
+                f"Groups with fewer than {L} income values": f"{report['violating_groups']:,}",
+                "Share of groups deleted": pct(report["violation_ratio"]),
+                "Records before": f"{report['records_before']:,}",
+                "Records after": f"{report['records_after']:,}",
+                "Records deleted": f"{report['records_removed']:,}",
+                "Share of records deleted at this step": pct(report["suppression_rate"]),
+            }
+            st.table(
+                pd.DataFrame({"l-diversity step": rows}),
+                alt="What the l-diversity step checked and deleted",
             )
 
-            st.json(l_report)
 
-            st.metric("Records After L-Diversity", len(df_ldiv))
-            st.metric("Suppression Rate", pct(l_report["suppression_rate"]))
+def show_results(current: Settings) -> None:
+    last = st.session_state.get("last_run")
+    if last is None:
+        st.info(
+            "1. In the sidebar, choose the columns an attacker could know.\n"
+            "2. Choose a method and how strong the protection should be.\n"
+            "3. Select **Run Analysis**.\n\n"
+            "You will see what the release protects, what it costs and how the two methods "
+            "compare. You can then download the release as a CSV.",
+            title="How to start",
+        )
+        return
 
-        df_k_sup = df_ldiv
+    last = Settings(*last)
+    if last != current:
+        st.info("Settings changed. Run again to update.")
+    st.markdown(describe(last))
+    used = show_warnings(last)
+    st.caption("Protected: " + ", ".join(used.columns))
 
-    show_comparison(df, qids, k_value, enable_ldiv)
-    return df_k_sup
+    measured = measure_release(*used)
+    show_headlines(used, measured)
+    show_comparison(used)
+    show_unprotected(used)
+    show_release(used)
+    show_details(used, measured)
+
+
+# ------------------------------------------
+# DATASET
+# ------------------------------------------
+def show_dataset() -> None:
+    df, profile = load_data(), dataset_profile()
+    with st.container(horizontal=True):
+        st.metric("Records", f"{profile['rows']:,}", border=True)
+        st.metric("Columns", profile["cols"], border=True)
+        st.metric("File", "adult.csv", border=True)
+
+    st.subheader("Which columns could identify people?")
+    st.caption(
+        "Based only on how many different values a column has and how many are missing. "
+        "Deciding what to protect is still a judgement about what an attacker could know."
+    )
+    groups = analyse_qid_candidates(df, profile["suggested_qids"])
+    verdicts = {
+        "strong_candidates": "Strong candidate",
+        "weak_candidates": "Weak or optional",
+        "avoid_as_qid": "Avoid",
+    }
+    verdict = {row["column"]: verdicts[g] for g, rows in groups.items() for row in rows}
+    st.dataframe(
+        pd.DataFrame(
+            {
+                "Column": df.columns,
+                "As a protected column": [verdict.get(c, "Not suggested") for c in df.columns],
+                "Different values": [profile["unique"][c] for c in df.columns],
+                "Missing values": [profile["missing"][c] for c in df.columns],
+                "Share missing": [pct(profile["missing"][c] / len(df)) for c in df.columns],
+            }
+        ),
+        hide_index=True,
+        height="content",
+        column_config={
+            "Different values": st.column_config.NumberColumn(format="localized"),
+            "Missing values": st.column_config.NumberColumn(format="localized"),
+        },
+        key="columns_table",
+        alt="How suitable each column is as a protected column",
+    )
 
 
 # ------------------------------------------
 # STREAMLIT MAIN UI
 # ------------------------------------------
 def main():
-    st.set_page_config(
-        page_title="SafeData — Privacy Utility Dashboard",
-        layout="wide",
+    st.set_page_config(page_title="SafeData", page_icon=":material/shield_person:", layout="wide")
+    st.title("SafeData", anchor=False)
+    st.caption("See what anonymising a dataset protects, and what it costs.")
+
+    st.session_state.setdefault("view", RESULTS)
+    current, clicked = show_sidebar(list(load_data().columns), dataset_profile()["suggested_qids"])
+    if clicked and current.columns:
+        st.session_state["last_run"] = tuple(current)
+        st.session_state["view"] = RESULTS
+
+    view = st.segmented_control(
+        "View", [RESULTS, DATASET], key="view", required=True, label_visibility="collapsed"
     )
+    if clicked and not current.columns:
+        st.error("Choose at least one column to protect.")
 
-    st.title("SafeData — Privacy & Utility Preserving Framework")
-
-    df = load_data()
-    summary = show_profile(df)
-
-    tab1, tab2 = st.tabs(["Dataset & QID Candidates", "Risk–Utility Explorer"])
-
-    with tab1:
-        show_qid_analysis(df, summary["suggested_qids"])
-
-    with tab2:
-        default_policy_qids = [
-            q for q in ["age", "sex", "education", "native-country"]
-            if q in df.columns
-        ]
-
-        st.sidebar.header("Configuration")
-
-        mode = st.sidebar.radio(
-            "QID Selection Mode",
-            [
-                "Full Suggested (Mode A)",
-                "Policy QIDs (Mode B)",
-                "Custom (Mode C)",
-                "All except income (Mode D)",
-            ],
-            index=1,
-        )
-
-        method = st.sidebar.radio("Anonymisation Method", [SUPPRESSION, MONDRIAN])
-
-        k_value = st.sidebar.slider("k-Anonymity (k value)", 2, 20, 5, step=1)
-
-        enable_ldiv = st.sidebar.checkbox("Apply L-Diversity (Distinct)", value=False)
-
-        # Only Mondrian can apply t, so the download would not match with deletion.
-        is_mondrian = method == MONDRIAN
-        enable_t = st.sidebar.checkbox(
-            "Apply t-Closeness (Mondrian only)", value=False, disabled=not is_mondrian
-        )
-        t_value = st.sidebar.slider(
-            "t (lower is stricter)", 0.05, 0.75, 0.5, step=0.05,
-            disabled=not (is_mondrian and enable_t),
-        )
-        t = t_value if is_mondrian and enable_t else None
-
-        if mode == "Full Suggested (Mode A)":
-            qids = summary["suggested_qids"]
-
-        elif mode == "Policy QIDs (Mode B)":
-            qids = default_policy_qids
-
-        elif mode == "All except income (Mode D)":
-            qids = [c for c in df.columns if c != SENSITIVE]
-
-        else:
-            qids = st.sidebar.multiselect(
-                "Select QIDs",
-                options=list(df.columns),
-                default=default_policy_qids,
-            )
-
-        if st.sidebar.button("Run Analysis"):
-            df_final = run_pipeline(df, qids, k_value, enable_ldiv, method, t)
-
-            if df_final is not None:
-                st.markdown("### Download Final Anonymised Dataset")
-                st.download_button(
-                    "Download CSV",
-                    df_final.to_csv(index=False).encode("utf-8"),
-                    "anonymised_output.csv",
-                    "text/csv",
-                )
+    if view == DATASET:
+        show_dataset()
+    else:
+        show_results(current)
 
 
 if __name__ == "__main__":
