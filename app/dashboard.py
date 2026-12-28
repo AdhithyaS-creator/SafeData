@@ -10,6 +10,8 @@ Slow steps are cached by their settings, so redrawing the page is quick.
 
 from pathlib import Path
 from typing import Dict, List, NamedTuple, Optional, Tuple
+import random
+import re
 import sys
 
 import pandas as pd
@@ -23,7 +25,7 @@ if str(ROOT) not in sys.path:
 from safedata.attacks.inference import exposed_share, highest_confidence, identified_share
 from safedata.core.kanon import enforce_k_anonymity, generalise
 from safedata.core.ldiversity import enforce_l_diversity
-from safedata.core.mondrian import Mondrian
+from safedata.core.mondrian import MISSING, SEPARATOR, Mondrian
 from safedata.core.profiler import DataProfiler
 from safedata.core.publish import prepare_release
 from safedata.core.qid_selector import analyse_qid_candidates
@@ -53,13 +55,44 @@ L = 2
 
 # Shares between 0 and 1, in the order they are shown.
 MEASURES = {
-    "deleted": "Records deleted",
-    "lost": "Information lost",
+    "deleted": "People removed",
+    "lost": "Detail lost",
     "certain": "Incomes known for certain",
     "known": "Incomes known at 90% confidence or more",
     "identified": "High earners (over $50K) identified at 75% confidence or more",
     "confidence": "Highest confidence that someone is a high earner (over $50K)",
 }
+
+
+LIGHT, BALANCED, STRICT = "Light", "Balanced", "Strict"
+
+# The value each preset gives to every control, by widget key.
+PRESETS = {
+    LIGHT: {
+        "columns_mode": BASIC, "method": DELETION, "k": 5,
+        "l_diversity": False, "t_closeness": False, "t": 0.5,
+    },
+    BALANCED: {
+        "columns_mode": NOT_INCOME, "method": MONDRIAN, "k": 5,
+        "l_diversity": True, "t_closeness": True, "t": 0.5,
+    },
+    STRICT: {
+        "columns_mode": NOT_INCOME, "method": MONDRIAN, "k": 10,
+        "l_diversity": True, "t_closeness": True, "t": 0.3,
+    },
+}
+PRESET_NOTES = {
+    LIGHT: "Hides 4 basic facts by removing people who stand out.",
+    BALANCED: "Hides all 12 facts and limits guessing about income.",
+    STRICT: "Hides all 12 facts in larger groups and limits guessing further.",
+    CUSTOM: "Your own settings, chosen under Fine-tune.",
+}
+
+# Unique in the original data, and in a group of 10 to 20 in the Balanced release.
+FIRST_PERSON = 14
+FACTS_SHOWN = 6
+MAX_ICONS = 40
+INCOME_NAMES = {">50K": "over $50K", "<=50K": "$50K or less"}
 
 
 class Settings(NamedTuple):
@@ -79,6 +112,17 @@ def pct(x: float) -> str:
     if 0.999 < x < 1 - 1e-9:
         return ">99.9%"
     return f"{x * 100:.1f}%"
+
+
+def per_hundred(x: float) -> str:
+    """How many people in every 100, without rounding a small value to none."""
+    if x == 0:
+        return "none"
+    if x < 0.01:
+        return "fewer than 1"
+    if 0.99 < x < 1:
+        return "more than 99"
+    return f"{x * 100:.0f}"
 
 
 # ------------------------------------------
@@ -189,60 +233,234 @@ def deletion_steps(columns: Tuple[str, ...], k: int, l_diversity: bool) -> dict:
 # ------------------------------------------
 # SIDEBAR
 # ------------------------------------------
+def settings_from(controls, all_columns: List[str], suggested: List[str]) -> Settings:
+    """The settings that a set of control values stands for."""
+    columns = {
+        BASIC: BASIC_COLUMNS,
+        NOT_INCOME: [c for c in all_columns if c != SENSITIVE],
+        EVERY: suggested,
+    }.get(controls["columns_mode"])
+    if columns is None:
+        columns = controls.get("custom_columns", BASIC_COLUMNS)
+    # Only Mondrian can apply t.
+    use_t = controls["method"] == MONDRIAN and controls["t_closeness"]
+    return Settings(
+        controls["method"],
+        tuple(columns),
+        controls["k"],
+        controls["l_diversity"],
+        controls["t"] if use_t else None,
+    )
+
+
+def apply_preset() -> None:
+    st.session_state.update(PRESETS.get(st.session_state["preset"], {}))
+
+
 def show_sidebar(all_columns: List[str], suggested: List[str]) -> Tuple[Settings, bool]:
     """Draw the controls. Returns the chosen settings and whether Run was clicked."""
+    state = st.session_state
+    for key, value in PRESETS[BALANCED].items():
+        state.setdefault(key, value)
+
+    # Session state already holds the latest choices, so the preset can be named
+    # before the controls below it are drawn.
+    current = settings_from(state, all_columns, suggested)
+    names = {settings_from(p, all_columns, suggested): name for name, p in PRESETS.items()}
+    state["preset"] = names.get(current, CUSTOM)
+
     with st.sidebar:
-        st.subheader("Columns to protect")
-        choice = st.radio(
-            "Columns to protect",
-            [BASIC, NOT_INCOME, EVERY, CUSTOM],
-            key="columns_mode",
+        st.subheader("How much protection?", anchor=False)
+        st.segmented_control(
+            "How much protection?",
+            list(PRESETS) + ([CUSTOM] if state["preset"] == CUSTOM else []),
+            key="preset",
+            required=True,
+            on_change=apply_preset,
             label_visibility="collapsed",
+            width="stretch",
         )
-        columns = {
-            BASIC: BASIC_COLUMNS,
-            NOT_INCOME: [c for c in all_columns if c != SENSITIVE],
-            EVERY: suggested,
-        }.get(choice)
-        if columns is None:
-            columns = st.multiselect(
-                "Choose columns",
-                all_columns,
-                default=BASIC_COLUMNS,
-                key="custom_columns",
-                persist_state="page",
+        st.caption(PRESET_NOTES[state["preset"]])
+        with st.expander("Fine-tune", icon=":material/tune:", key="fine_tune"):
+            show_controls(all_columns)
+        clicked = st.button("Run Analysis", type="primary", width="stretch", key="run")
+        st.divider()
+        st.markdown(
+            ":orange[:material/person:] Exposed  \n:blue[:material/person:] Hidden in a group"
+        )
+    return current, clicked
+
+
+def show_controls(all_columns: List[str]) -> None:
+    state = st.session_state
+    st.radio("Columns to protect", [BASIC, NOT_INCOME, EVERY, CUSTOM], key="columns_mode")
+    if state["columns_mode"] == CUSTOM:
+        st.multiselect(
+            "Choose columns",
+            all_columns,
+            default=BASIC_COLUMNS,
+            key="custom_columns",
+            persist_state="page",
+        )
+    st.radio("Method", [DELETION, MONDRIAN], key="method")
+    st.slider(
+        "k (smallest group size)", 2, 20, key="k",
+        help="Everyone shares their protected values with at least k - 1 other people. "
+        "A higher k hides people in larger groups but loses more detail.",
+    )
+    st.checkbox(
+        "l-diversity (L = 2)", key="l_diversity",
+        help="Every group must contain both income values, so nobody's income is "
+        "certain from their group. It can still be very likely.",
+    )
+    if state["method"] == MONDRIAN:
+        st.checkbox(
+            "t-closeness", key="t_closeness", persist_state="page",
+            help="Keeps each group's mix of incomes close to everyone's, which limits "
+            "how confidently an income can be guessed.",
+        )
+        if state["t_closeness"]:
+            st.slider(
+                "t (lower is stricter)", 0.05, 0.75, step=0.05, key="t", persist_state="page"
             )
 
-        st.subheader("Method")
-        method = st.radio(
-            "Method", [DELETION, MONDRIAN], key="method", label_visibility="collapsed"
-        )
 
-        st.subheader("Protection level")
-        k = st.slider(
-            "k (smallest group size)", 2, 20, 5, key="k",
-            help="Everyone shares their protected values with at least k - 1 other people. "
-            "A higher k hides people in larger groups but loses more detail.",
-        )
-        l_diversity = st.checkbox(
-            "l-diversity (L = 2)", key="l_diversity",
-            help="Every group must contain both income values, so nobody's income is "
-            "certain from their group. It can still be very likely.",
-        )
-        t = None
-        if method == MONDRIAN:  # only Mondrian can apply t
-            if st.checkbox(
-                "t-closeness", key="t_closeness", persist_state="page",
-                help="Keeps each group's mix of incomes close to everyone's, which limits "
-                "how confidently an income can be guessed.",
-            ):
-                t = st.slider(
-                    "t (lower is stricter)", 0.05, 0.75, 0.5, step=0.05,
-                    key="t", persist_state="page",
-                )
+# ------------------------------------------
+# FOLLOW ONE PERSON
+# ------------------------------------------
+class Matches(NamedTuple):
+    values: Dict[str, object]  # what the table says about the person
+    count: int  # records that look the same, including theirs
+    incomes: Dict[str, float]  # share of those records with each income
 
-        clicked = st.button("Run Analysis", type="primary", width="stretch", key="run")
-    return Settings(method, tuple(columns), k, l_diversity, t), clicked
+
+def find_matches(table: pd.DataFrame, columns: Tuple[str, ...], person: int) -> Optional[Matches]:
+    """
+    Everyone who looks the same as this person on the protected columns.
+
+    The table's index must still say who each record is, so this needs the
+    output of build_release, never the published table. Returns None if the
+    person was deleted.
+    """
+    if person not in table.index:
+        return None
+    values = {c: table.at[person, c] for c in columns}
+    same = pd.Series(True, index=table.index)
+    for col, value in values.items():
+        # A missing value matches other missing values, as it does in the groups.
+        same &= table[col].isna() if pd.isna(value) else table[col] == value
+    incomes = table.loc[same, SENSITIVE].value_counts(normalize=True).to_dict()
+    return Matches(values, int(same.sum()), incomes)
+
+
+def readable(value: object, full: bool = False) -> str:
+    """A value or published range in plain words. Long lists are cut unless full."""
+    if pd.isna(value):
+        return MISSING
+    options = re.sub(r"\d{4,}", lambda m: f"{int(m[0]):,}", str(value)).split(SEPARATOR)
+    if len(options) < 3:
+        return " or ".join(options)
+    return ", ".join(options) if full else f"{options[0]} or {len(options) - 1} others"
+
+
+def income_name(value: str) -> str:
+    return INCOME_NAMES.get(value, value)
+
+
+def income_guess(incomes: Dict[str, float]) -> str:
+    """What the matching records give away about the person's income."""
+    best = max(incomes, key=incomes.get)
+    share = incomes[best]
+    name = income_name(best)
+    if len(incomes) == 1:
+        return (
+            "They all have the same income, so the attacker knows it for certain: "
+            f":orange[**{name}**]."
+        )
+    if list(incomes.values()).count(share) > 1:
+        return "Their incomes are evenly split, so a guess is no better than a coin toss."
+    likely = "more than 99" if share > 0.99 else f"{share * 100:.0f}"
+    return f"Best guess at income: **{name}**, {likely}% likely."
+
+
+def show_matches(found: Matches, facts: List[str], guess_income: bool) -> None:
+    st.markdown(
+        "  \n".join(f"{fact_name(c)}: **{readable(found.values[c])}**" for c in facts)
+    )
+    exposed = found.count == 1
+    icons = " ".join([":material/person:"] * min(found.count, MAX_ICONS))
+    st.markdown(f"### :{'orange' if exposed else 'blue'}[{icons}]", anchors=False)
+    if found.count > MAX_ICONS:
+        st.caption(f"and {found.count - MAX_ICONS:,} more")
+    if exposed:
+        income = income_name(next(iter(found.incomes)))
+        end = f", and their income: :orange[**{income}**]." if guess_income else "."
+        st.markdown(f"**1 match.** The attacker has found them{end}")
+        return
+    text = f"**{found.count:,} matches.** The attacker cannot tell which one is them."
+    st.markdown(f"{text} {income_guess(found.incomes)}" if guess_income else text)
+
+
+def fact_name(column: str) -> str:
+    return column.replace("-", " ").capitalize()
+
+
+def another_person() -> None:
+    st.session_state["person"] = random.choice(load_data().index.tolist())
+
+
+def show_person(settings: Settings) -> None:
+    """What an attacker who knows the protected columns learns about one person."""
+    st.subheader("Follow one person", anchor=False)
+    person = st.session_state.setdefault("person", FIRST_PERSON)
+    columns = settings.columns
+    before = find_matches(load_data(), columns, person)
+    # In source order, where the index still says who each record is.
+    after = find_matches(build_release(*settings), columns, person)
+
+    # Facts that changed come first; both cards keep the order of the data.
+    changed = [
+        c for c in columns
+        if after and readable(before.values[c]) != readable(after.values[c])
+    ]
+    chosen = (changed + [c for c in columns if c not in changed])[:FACTS_SHOWN]
+    facts = [c for c in columns if c in chosen]
+    guess_income = SENSITIVE not in columns
+
+    left, right = st.columns(2, gap="medium")
+    with left.container(border=True, height="stretch", key="original_card"):
+        st.markdown("**Original data**")
+        show_matches(before, facts, guess_income)
+    with right.container(border=True, height="stretch", key="release_card"):
+        st.markdown("**This release**")
+        if after is None:
+            st.markdown(
+                "**Deleted.** This person was removed, so the attacker cannot find them "
+                "here. Anyone using the data loses their record too."
+            )
+        else:
+            show_matches(after, facts, guess_income)
+
+    st.button(
+        "Try another person", icon=":material/shuffle:", on_click=another_person,
+        key="another_person",
+    )
+    shortened = after and any(readable(v) != readable(v, True) for v in after.values.values())
+    if len(columns) > FACTS_SHOWN or shortened:
+        with st.expander(f"All {len(columns)} facts in full", key="all_facts"):
+            st.table(
+                pd.DataFrame(
+                    {
+                        "Original data": [readable(before.values[c], True) for c in columns],
+                        "This release": [
+                            readable(after.values[c], True) if after else "Deleted"
+                            for c in columns
+                        ],
+                    },
+                    index=[fact_name(c) for c in columns],
+                ),
+                alt="Every protected fact about this person, before and after",
+            )
 
 
 # ------------------------------------------
@@ -278,38 +496,53 @@ def show_warnings(settings: Settings) -> Settings:
     return settings
 
 
-def show_headlines(settings: Settings, measured: dict) -> None:
+def show_answer(settings: Settings, measured: dict) -> None:
+    """The main result in one sentence."""
+    n = len(settings.columns)
+    facts = f"these {n} facts" if n != 1 else "this 1 fact"
     before = original_risk(settings.columns)["uniqueness_ratio"]
+    after = measured["risk"]["uniqueness_ratio"]
+    before, after = (
+        f":{'orange' if x else 'blue'}[{per_hundred(x)}]" for x in (before, after)
+    )
+    st.header(
+        f"Of every 100 people, an attacker who knows {facts} could single out {before}. "
+        f"In this release: {after}.",
+        anchor=False,
+    )
+    note = (
+        f"This counts only the {n} protected column{'s' if n != 1 else ''}. "
+        "It does not mean the release is risk-free."
+    )
+    if SENSITIVE not in settings.columns:
+        note += " The attacker could still guess some incomes: see below."
+    st.caption(note)
+
+
+def show_cost(measured: dict) -> None:
+    st.subheader("What it cost", anchor=False)
     shares = measured["shares"]
-    with st.container(horizontal=True, key="headlines"):
+    with st.container(horizontal=True, key="cost"):
+        st.metric("People removed", pct(shares["deleted"]), border=True)
         st.metric(
-            "Unique before", pct(before), border=True,
-            help="People whose combination of protected values nobody else has, "
-            "in the original data.",
-        )
-        st.metric(
-            "Unique after", pct(measured["risk"]["uniqueness_ratio"]), border=True,
-            help="The same count in the release. k-anonymity always brings this to zero, "
-            "so it says nothing about columns that were not protected.",
-        )
-        st.metric("Records deleted", pct(shares["deleted"]), border=True)
-        st.metric(
-            "Information lost", pct(shares["lost"]), border=True,
+            "Detail lost", pct(shares["lost"]), border=True,
             help="From 0% (published exactly) to 100% (nothing left), averaged over all "
-            "columns. Deleted records count as fully lost.",
+            "columns. People who were removed count as fully lost.",
         )
         if "confidence" in shares:
             st.metric(
-                "Highest confidence, over $50K", pct(shares["confidence"]), border=True,
+                "Best an attacker can do on a high income", pct(shares["confidence"]),
+                border=True,
                 help="The most certain an attacker can be, from the protected columns, that "
-                "any one person is a high earner.",
+                "any one person earns over $50K. Lower is better.",
             )
-    st.caption("Unique people are counted on the protected columns only.")
 
 
 def show_comparison(settings: Settings) -> None:
     """Both methods on the same data and settings."""
     st.subheader("Method comparison")
+    st.markdown(describe(settings))
+    st.caption("Protected: " + ", ".join(settings.columns))
     measured = {
         DELETION: measure_release(*settings._replace(method=DELETION, t=None)),
         MONDRIAN: measure_release(*settings._replace(method=MONDRIAN)),
@@ -465,27 +698,15 @@ def show_details(settings: Settings, measured: dict) -> None:
 
 
 def show_results(current: Settings) -> None:
-    last = st.session_state.get("last_run")
-    if last is None:
-        st.info(
-            "1. In the sidebar, choose the columns an attacker could know.\n"
-            "2. Choose a method and how strong the protection should be.\n"
-            "3. Select **Run Analysis**.\n\n"
-            "You will see what the release protects, what it costs and how the two methods "
-            "compare. You can then download the release as a CSV.",
-            title="How to start",
-        )
-        return
-
-    last = Settings(*last)
+    last = Settings(*st.session_state["last_run"])
     if last != current:
         st.info("Settings changed. Run again to update.")
-    st.markdown(describe(last))
     used = show_warnings(last)
-    st.caption("Protected: " + ", ".join(used.columns))
 
     measured = measure_release(*used)
-    show_headlines(used, measured)
+    show_answer(used, measured)
+    show_person(used)
+    show_cost(measured)
     show_comparison(used)
     show_unprotected(used)
     show_release(used)
@@ -539,12 +760,17 @@ def show_dataset() -> None:
 # STREAMLIT MAIN UI
 # ------------------------------------------
 def main():
-    st.set_page_config(page_title="SafeData", page_icon=":material/shield_person:", layout="wide")
+    st.set_page_config(
+        page_title="SafeData",
+        page_icon=":material/shield_person:",
+        layout="wide",
+        initial_sidebar_state=360,  # wide enough for the presets and Custom on one row
+    )
     st.title("SafeData", anchor=False)
-    st.caption("See what anonymising a dataset protects, and what it costs.")
 
     st.session_state.setdefault("view", RESULTS)
     current, clicked = show_sidebar(list(load_data().columns), dataset_profile()["suggested_qids"])
+    st.session_state.setdefault("last_run", tuple(current))  # Balanced on first load
     if clicked and current.columns:
         st.session_state["last_run"] = tuple(current)
         st.session_state["view"] = RESULTS

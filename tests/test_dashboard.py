@@ -1,4 +1,5 @@
 import io
+import random
 from pathlib import Path
 
 import pandas as pd
@@ -6,18 +7,27 @@ import pytest
 from streamlit.testing.v1 import AppTest
 
 from app.dashboard import (
+    BALANCED,
     BASIC,
     BASIC_COLUMNS,
     CUSTOM,
     DELETION,
     EVERY,
+    FIRST_PERSON,
+    LIGHT,
     MEASURES,
     MONDRIAN,
     NOT_INCOME,
+    STRICT,
     build_release,
+    find_matches,
+    income_guess,
     measure_release,
     pct,
+    per_hundred,
+    readable,
 )
+from safedata.core.mondrian import SEPARATOR
 from safedata.core.publish import prepare_release
 
 APP = str(Path(__file__).resolve().parents[1] / "app" / "dashboard.py")
@@ -35,9 +45,9 @@ def run(
     app.radio(key="columns_mode").set_value(columns)
     app.radio(key="method").set_value(method)
     app.checkbox(key="l_diversity").set_value(ldiv)
+    # On first load t-closeness is on, so both of its controls are there.
+    app.checkbox(key="t_closeness").set_value(t is not None)
     if t is not None:
-        app.run()  # selecting Mondrian shows the t-closeness checkbox
-        app.checkbox(key="t_closeness").set_value(True).run()
         app.slider(key="t").set_value(t)
     app.button(key="run").click().run()
     assert not app.exception
@@ -58,8 +68,30 @@ def notices(app: AppTest) -> list:
 
 
 def page_text(app: AppTest) -> str:
-    text = [e.value for kind in (app.markdown, app.caption, app.info) for e in kind]
+    kinds = (app.header, app.subheader, app.markdown, app.caption, app.info)
+    text = [e.value for kind in kinds for e in kind]
     return " ".join(text + [m.label for m in app.metric] + [str(t.value) for t in app.table])
+
+
+def preset(app: AppTest) -> str:
+    return app.segmented_control(key="preset").value
+
+
+def last_run(app: AppTest) -> tuple:
+    return tuple(app.session_state["last_run"])
+
+
+def card(app: AppTest, name: str) -> str:
+    """The text of the "original" or "release" card."""
+    box = app.container(key=f"{name}_card")
+    return " ".join(e.value for kind in (box.markdown, box.caption) for e in kind)
+
+
+def follow(app: AppTest, person: int) -> AppTest:
+    app.session_state["person"] = person
+    app.run()
+    assert not app.exception
+    return app
 
 
 def has(app: AppTest, collection: str, key: str) -> bool:
@@ -82,23 +114,56 @@ def downloads(monkeypatch):
 
 
 # ---------- What is shown ----------
-def test_explains_what_to_do_before_the_first_run():
+def test_first_load_shows_the_balanced_results(adult):
     app = start()
+    assert not app.exception and not app.info
+    assert preset(app) == BALANCED
+    twelve = tuple(c for c in adult.columns if c != "income")
+    assert last_run(app) == (MONDRIAN, twelve, 5, True, 0.5)
+    assert "these 12 facts could single out :orange[77]" in app.header[0].value
+    assert "In this release: :blue[none]" in app.header[0].value
+    assert "does not mean the release is risk-free" in page_text(app)
+    assert [m.value for m in app.metric] == ["0.0%", "15.8%", "73.9%"]
+
+
+# ---------- Presets ----------
+def test_each_preset_gives_its_settings(adult):
+    twelve = tuple(c for c in adult.columns if c != "income")
+    expected = {
+        LIGHT: (DELETION, tuple(BASIC_COLUMNS), 5, False, None),
+        STRICT: (MONDRIAN, twelve, 10, True, 0.3),
+        BALANCED: (MONDRIAN, twelve, 5, True, 0.5),
+    }
+    app = start()
+    for name, settings in expected.items():
+        app.segmented_control(key="preset").set_value(name).run()
+        assert preset(app) == name
+        app.button(key="run").click().run()
+        assert not app.exception
+        assert last_run(app) == settings
+
+
+@pytest.mark.parametrize(
+    "kind, key, value",
+    [
+        ("radio", "columns_mode", BASIC),
+        ("radio", "method", DELETION),
+        ("slider", "k", 6),
+        ("checkbox", "l_diversity", False),
+        ("checkbox", "t_closeness", False),
+        ("slider", "t", 0.45),
+    ],
+)
+def test_changing_a_control_shows_custom(kind, key, value):
+    app = start()
+    control = getattr(app, kind)(key=key)
+    before = control.value
+    control.set_value(value).run()
+    assert preset(app) == CUSTOM
+    # Putting it back names the preset again.
+    getattr(app, kind)(key=key).set_value(before).run()
+    assert preset(app) == BALANCED
     assert not app.exception
-    assert "Run Analysis" in app.info[0].value
-    assert not app.metric and not app.table
-
-
-def test_default_settings():
-    app = start()
-    assert app.radio(key="columns_mode").value == BASIC
-    assert app.radio(key="method").value == DELETION
-    assert app.slider(key="k").value == 5
-    assert not app.checkbox(key="l_diversity").value
-    app.radio(key="method").set_value(MONDRIAN).run()
-    assert not app.checkbox(key="t_closeness").value
-    app.checkbox(key="t_closeness").set_value(True).run()
-    assert app.slider(key="t").value == 0.5
 
 
 @pytest.mark.parametrize("method", [DELETION, MONDRIAN])
@@ -122,7 +187,11 @@ def test_income_figures_are_hidden_when_income_is_protected(method):
     app = run(method, EVERY)
     assert len(app.warning) == 1
     assert "l-diversity on income does not apply" in app.warning[0].value
-    assert not any("confidence" in m.label for m in app.metric)
+    assert not any("income" in m.label for m in app.metric)
+    # The person's cards make no guess either.
+    cards = card(app, "original") + card(app, "release")
+    assert "guess" not in cards and "their income" not in cards
+    assert "guess" not in " ".join(c.value for c in app.caption)
     shown = " ".join(comparison(app).index)
     assert "Income" not in shown and "High earners" not in shown
 
@@ -147,7 +216,7 @@ def test_dataset_view_and_run_returns_to_results():
     assert len(app.dataframe[0].value) == 13
     app.button(key="run").click().run()
     assert app.segmented_control(key="view").value == "Results"
-    assert "Records deleted" in [m.label for m in app.metric]
+    assert "People removed" in [m.label for m in app.metric]
 
 
 def test_never_claims_a_release_is_safe():
@@ -175,6 +244,7 @@ def test_t_closeness_on(ldiv):
 
 def test_t_closeness_is_only_offered_with_mondrian():
     app = start()
+    app.segmented_control(key="preset").set_value(LIGHT).run()
     assert not has(app, "checkbox", "t_closeness")
     # A box ticked under Mondrian must not carry over to deletion.
     app = run(MONDRIAN, t=0.3)
@@ -191,6 +261,136 @@ def test_income_as_protected_column_switches_t_closeness_off():
     app = run(MONDRIAN, EVERY, ldiv=False, t=0.3)
     assert ["t-closeness on income does not apply" in w for w in warnings(app)] == [True]
     assert "t-closeness" not in comparison(app).index
+
+
+# ---------- Follow one person ----------
+def group_sizes(table: pd.DataFrame, columns: tuple) -> pd.Series:
+    groups = table.groupby(list(columns), observed=True, dropna=False)
+    return groups[columns[0]].transform("size")
+
+
+def fits(exact, published) -> bool:
+    """Whether an exact value is one the published value could stand for."""
+    if pd.isna(exact):
+        return pd.isna(published) or "Missing" in str(published).split(SEPARATOR)
+    if isinstance(exact, str):
+        if published == "Non-US":
+            return exact != "United-States"
+        return exact in published.split(SEPARATOR)
+    low, _, high = str(published).partition("-")
+    return int(low) <= exact <= int(high or low)
+
+
+def test_first_person_is_unique_and_then_in_a_group_of_10_to_20(adult):
+    columns = tuple(c for c in adult.columns if c != "income")
+    assert find_matches(adult, columns, FIRST_PERSON).count == 1
+    release = build_release(MONDRIAN, columns, 5, True, 0.5)
+    assert 10 <= find_matches(release, columns, FIRST_PERSON).count <= 20
+
+
+@pytest.mark.parametrize(
+    "method, every, t", [(DELETION, False, None), (MONDRIAN, False, 0.5), (MONDRIAN, True, 0.5)]
+)
+def test_matches_are_the_real_group_and_the_same_person(adult, method, every, t):
+    columns = tuple(c for c in adult.columns if c != "income") if every else tuple(BASIC_COLUMNS)
+    release = build_release(method, columns, 5, True, t)
+    before, after = group_sizes(adult, columns), group_sizes(release, columns)
+    people = release.sample(25, random_state=0).index.tolist()
+    people += release.index[release["native-country"].isna()][:5].tolist()
+    for person in people:
+        original = find_matches(adult, columns, person)
+        published = find_matches(release, columns, person)
+        assert original.count == before[person]
+        assert published.count == after[person] >= 5
+        assert sum(published.incomes.values()) == pytest.approx(1)
+        for col in columns:
+            assert fits(adult.at[person, col], published.values[col]), (person, col)
+
+
+def test_cards_for_the_first_person():
+    app = start()
+    original, release = card(app, "original"), card(app, "release")
+    assert "Age: **48**" in original and "Age: **38-48**" in release
+    assert original.count(":material/person:") == 1 and "### :orange[" in original
+    assert "**1 match.** The attacker has found them, and their income" in original
+    assert "over $50K" in original
+    assert release.count(":material/person:") == 15 and "### :blue[" in release
+    assert "**15 matches.** The attacker cannot tell which one is them." in release
+    assert "Best guess at income: **over $50K**, 73% likely." in release
+    # Facts that changed are shown first, with long lists cut short.
+    assert "Occupation: **Adm-clerical or 4 others**" in release
+    assert original.count("  \n") == release.count("  \n") == 5  # six facts each
+    full = next(t.value for t in app.table if "This release" in t.value.columns)
+    assert len(full) == 12
+    assert "Machine-op-inspct" in full.loc["Occupation", "This release"]
+
+
+def test_several_matches_in_the_original_are_not_called_found():
+    app = run(DELETION, ldiv=False)
+    original = card(app, "original")
+    assert "**145 matches.** The attacker cannot tell which one is them." in original
+    assert "found" not in original and ":orange[" not in original
+    assert original.count(":material/person:") == 40 and "and 105 more" in original
+
+
+def test_a_deleted_person_is_said_to_be_deleted(adult):
+    release = build_release(DELETION, tuple(BASIC_COLUMNS), 5, False, None)
+    person = adult.index.difference(release.index)[0]
+    app = follow(run(DELETION, ldiv=False), person)
+    text = card(app, "release")
+    assert "**Deleted.**" in text
+    assert "match" not in text and "guess" not in text and ":material/person:" not in text
+
+
+def test_a_group_with_one_income_is_known_for_certain():
+    columns = tuple(BASIC_COLUMNS)
+    release = build_release(DELETION, columns, 5, False, None)
+    groups = release.groupby(list(columns), observed=True, dropna=False)["income"]
+    person = release.index[groups.transform("nunique") == 1][0]
+    text = card(follow(run(DELETION, ldiv=False), person), "release")
+    assert "cannot tell which one is them" in text
+    assert "the attacker knows it for certain" in text and "likely" not in text
+
+
+def test_the_same_person_is_kept_when_settings_change(monkeypatch):
+    app = start()
+    monkeypatch.setattr(random, "choice", lambda people: people[100])
+    app.button(key="another_person").click().run()
+    assert app.session_state["person"] == 100
+    original, release = card(app, "original"), card(app, "release")
+    assert "Age: **48**" not in original
+
+    # Nothing changes until the new settings are run.
+    app.segmented_control(key="preset").set_value(STRICT).run()
+    assert STALE in notices(app)
+    assert (card(app, "original"), card(app, "release")) == (original, release)
+    app.button(key="run").click().run()
+    assert app.session_state["person"] == 100
+    assert card(app, "release") != release
+    age = original.split("Age: **")[1].split("**")[0]
+    assert f"Age: **{age}**" in card(app, "original")
+
+
+def test_income_guess_by_hand():
+    assert "over $50K**, 73% likely" in income_guess({">50K": 11 / 15, "<=50K": 4 / 15})
+    assert "$50K or less**, more than 99% likely" in income_guess({"<=50K": 0.996, ">50K": 0.004})
+    assert "coin toss" in income_guess({">50K": 0.5, "<=50K": 0.5})
+    assert "for certain: :orange[**$50K or less**]" in income_guess({"<=50K": 1.0})
+
+
+@pytest.mark.parametrize(
+    "value, short, full",
+    [
+        (48, "48", "48"),
+        ("2829-15024", "2,829-15,024", "2,829-15,024"),
+        ("9th | HS-grad", "9th or HS-grad", "9th or HS-grad"),
+        ("a | b | c", "a or 2 others", "a, b, c"),
+        (None, "Missing", "Missing"),
+    ],
+)
+def test_readable_values(value, short, full):
+    assert readable(value) == short
+    assert readable(value, full=True) == full
 
 
 # ---------- Results stay with the last run ----------
@@ -277,6 +477,15 @@ def test_values_are_unchanged_by_the_redesign(adult):
 )
 def test_percentages(value, text):
     assert pct(value) == text
+
+
+@pytest.mark.parametrize(
+    "share, text",
+    [(0, "none"), (0.004, "fewer than 1"), (0.0665, "7"), (0.7712, "77"),
+     (0.996, "more than 99"), (1, "100")],
+)
+def test_people_in_every_hundred(share, text):
+    assert per_hundred(share) == text
 
 
 def test_chart_and_table_agree():
